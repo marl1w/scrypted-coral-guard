@@ -665,9 +665,12 @@ export class GuardMixin extends SettingsMixinDeviceBase<VideoCamera & MotionSens
             return;
         const personOnly: TrackerConfig = { ...DEFAULTS.tracker, start_thr: person.start_thr, cont_thr: person.cont_thr };
         this.plugin.client.config(this.verifierId, full).catch((e: any) => {
-            // an older service may reject the vehicle/animal keys: retry with the person keys only
-            if (e?.status === 400 || e?.status === 422)
+            // an older service may reject the vehicle/animal keys: retry with the person keys only. Said out loud: the
+            // camera then runs on the service defaults for everything else (sizes, fast confirmation, detect groups).
+            if (e?.status === 400 || e?.status === 422) {
+                this.console.warn(`tracker config rejected by the service (${maskUrls(String(e?.message || e))}): only the person thresholds are applied`);
                 return this.plugin.client.config(this.verifierId, personOnly);
+            }
             throw e;
         }).then(() => { this.configPosted = true; }).catch(e => {
             // best effort: a failed config post is retried on recovery, it does not change motion.

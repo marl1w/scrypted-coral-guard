@@ -260,6 +260,24 @@ def test_camera_cap_and_sweeps():
     assert not r2.known("x", 10.0 + S.OVERRIDE_IDLE_S + 5)                 # idle overrides are swept
 
 
+def test_overrides_of_a_camera_sending_frames_are_never_swept():
+    # Live bug (0.3.65): the idle clock of an override moved only on set_config, so 7 days after the client last posted it,
+    # the first frame gap longer than the session ttl (120 s) dropped the camera's overrides for good and it ran on defaults.
+    r = S.Registry()
+    r.set_config("cam", {"fast_confirm": True, "min_area_person": 0.002}, 0.0)
+    wall = 0.0
+    gap_at = 7.5 * 86400
+    while wall < 8 * 86400:
+        r.update("cam", T0, [], wall)
+        wall += 600.0 if gap_at <= wall < gap_at + 600.0 else 60.0          # one 10-minute frame gap at day 7.5
+    r.update("cam", T0, [], wall)
+    cfg = r.config("cam")
+    assert cfg.fast_confirm is True and cfg.min_area_person == 0.002
+    # a camera that stops sending frames altogether is still forgotten after the idle period
+    assert r.known("cam", wall + 10.0)
+    assert not r.known("cam", wall + S.OVERRIDE_IDLE_S + 200.0)
+
+
 def test_sweep_is_amortised():
     class Counting(dict):
         scans = 0

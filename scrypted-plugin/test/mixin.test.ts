@@ -1846,6 +1846,8 @@ test('thresholds are posted to the service at start; an old service rejecting th
     assert.deepEqual(posted[0], { start_thr: 0.65, cont_thr: 0.2, vehicle_thr: 0.4, animal_start_thr: 0.6, animal_cont_thr: 0.3, min_area_person: 0, min_area_vehicle: 0, min_area_animal: 0, max_area_person: 0.85, single_min_h: 0.25, shape_hold: true, parking_spots: true, lookalikes: true, detect_person: true, detect_vehicle: true, detect_animal: true, zoom_out: 0, second_look: true, fast_confirm: false, name: 'Cam 1' });
     assert.deepEqual(posted[1], { start_thr: 0.65, cont_thr: 0.2 });
     assert.ok(!ctl.logs.some(l => /tracker config not applied/.test(String(l[1]))));
+    // the fallback is said out loud, with the service's reason: the camera runs on defaults for everything else
+    assert.ok(ctl.logs.some(l => /tracker config rejected by the service \(bad\): only the person thresholds are applied/.test(l.map(String).join(' '))));
     await h.mixin.release();
 });
 

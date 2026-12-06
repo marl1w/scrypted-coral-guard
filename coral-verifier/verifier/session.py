@@ -1072,6 +1072,12 @@ class Registry:
         with self.lock:
             self.sweep(wall_now)
             s = self._live(camera, wall_now)
+            # A frame keeps the camera's overrides alive: their idle clock is the camera's last activity, not the last
+            # set_config. Before 0.3.66 it was the latter, and 7 days after the client last posted them the first frame
+            # gap longer than the session ttl swept them, leaving the camera on defaults until the next post.
+            over = self._over.get(camera)
+            if over is not None:
+                self._over[camera] = (over[0], wall_now)
             if s is None:
                 self._admit(camera, wall_now)
                 s = self._sessions[camera] = Session(self.config(camera), wall_now)
