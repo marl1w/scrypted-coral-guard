@@ -187,8 +187,9 @@ def test_config_yaml_exposes_only_the_known_options():
         m = re.search(r"^" + block + r":\n((?:  .*\n)+)", txt, re.M)
         return [re.match(r"  (\w+):", l).group(1) for l in m.group(1).splitlines()]
     # three set options; the model_* ones are optional (empty = the built-in model) and only in the schema
-    assert keys("options") == ["token", "port", "log_level"]
-    assert keys("schema") == ["token", "port", "log_level", "model_url", "model_sha256", "model_token"]
+    # coral_max_clock (0.3.68) is read by run.sh/clock.sh at start, not by the service: it is not one of PUBLIC_OPTIONS
+    assert keys("options") == ["token", "port", "log_level", "coral_max_clock"]
+    assert keys("schema") == ["token", "port", "log_level", "model_url", "model_sha256", "model_token", "coral_max_clock"]
     assert 'token: "password"' in txt and "port: 8750" in txt and "log_level: info" in txt and 'model_token: "password?"' in txt
 
 

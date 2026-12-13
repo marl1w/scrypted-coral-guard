@@ -15,6 +15,18 @@ RUN curl -fsSL -o /tmp/edgetpu.deb "https://github.com/feranick/libedgetpu/relea
     && echo "${EDGETPU_SHA}  /tmp/edgetpu.deb" | sha256sum -c - \
     && apt-get update && apt-get install -y --no-install-recommends /tmp/edgetpu.deb && rm -rf /var/lib/apt/lists/* /tmp/edgetpu.deb
 
+# 0.3.68: the -max (full clock) runtime of the same release, unpacked beside it in /opt/edgetpu-max (never installed: the two packages
+# conflict). run.sh puts it first on LD_LIBRARY_PATH when the add-on option coral_max_clock is on; off (default) = the standard runtime above.
+# The sha256 was computed by us on download (2026-12-13; the release publishes none) and matches the value noted for the -max deb before.
+ARG EDGETPU_MAX_DEB=libedgetpu1-max_16.0tf2.17.1-1.bookworm_amd64.deb
+ARG EDGETPU_MAX_SHA=63fd00989d29160fa9894e115156a9abe456e88751fc9be89d26e4696200441b
+RUN curl -fsSL -o /tmp/edgetpu-max.deb "https://github.com/feranick/libedgetpu/releases/download/16.0TF2.17.1-1/${EDGETPU_MAX_DEB}" \
+    && echo "${EDGETPU_MAX_SHA}  /tmp/edgetpu-max.deb" | sha256sum -c - \
+    && dpkg-deb -x /tmp/edgetpu-max.deb /tmp/edgetpu-max \
+    && mkdir -p /opt/edgetpu-max && cp /tmp/edgetpu-max/usr/lib/x86_64-linux-gnu/libedgetpu.so.1.0 /opt/edgetpu-max/ \
+    && ln -s libedgetpu.so.1.0 /opt/edgetpu-max/libedgetpu.so.1 \
+    && rm -rf /tmp/edgetpu-max /tmp/edgetpu-max.deb
+
 # Python: tflite_runtime wheel from frigate-nvr/TFlite-builds v2.17.1 (cp311, x86_64) + pinned PyPI packages (no pillow: JPEG decode is cv2)
 ARG TFLITE_WHL=tflite_runtime-2.17.1-cp311-cp311-linux_x86_64.whl
 ARG TFLITE_SHA=a6b4e57f13c536a737aeb0ebd27618177ddbbabb1e4242c9c3403cd566fe71b6
@@ -53,5 +65,6 @@ COPY verifier /app
 COPY config.yaml /app/config.yaml
 RUN rm -f /app/fake_tpu.py
 COPY run.sh /run.sh
+COPY clock.sh /clock.sh
 RUN chmod +x /run.sh
 CMD ["/run.sh"]
