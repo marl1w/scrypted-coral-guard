@@ -243,7 +243,13 @@ BUSY_DEPTH = 1
 # by FROZEN["iou"] or more in every later frame is a still object (a bin, an appliance): marked "frozen" and left out of every person path. Once it
 # moves (overlap below FROZEN["iou"] but still FROZEN["moved_iou"] or more) it counts like any detection for the rest of the episode. Live 23-24 Nov:
 # the night false alarms on a black bin stayed at 0.98-1.00 of their pre-roll box, real people standing still at 0.50-0.87.
-FROZEN = {"enabled": True, "iou": 0.95, "moved_iou": 0.5}
+# 0.5.1: a person box strong enough to confirm on its own (the one-frame rule's evidence: second look "confirmed", score >= alive_score,
+# height >= alive_h of the frame) is never frozen, and its reference is dropped (it is someone, not something). The first frame is its own
+# reference, so it matched itself at IoU 1.0: anyone already in view when the episode began was hidden on that frame, and someone seen only
+# there (pre-roll, then gone) was lost. Live 29 Nov-12 Dec: 31 episodes had a frozen person >= 0.6, 29 of them real people (3 vetoed, 1 never
+# confirmed); 16 of their frames met this bar, no static object did (the 0.87 kitchen object is 0.07 tall; the gnome at most 0.74; 0 of
+# ~250 frames of the known static look-alikes). Weaker boxes keep the old rule: they confirm once they move.
+FROZEN = {"enabled": True, "iou": 0.95, "moved_iou": 0.5, "alive_score": 0.75, "alive_h": 0.25}
 # 0.3.67 scene objects (scene.py): learnt without labels. A candidate (same group, IoU >= iou, look >= thr) seen unchanged for learn_s, at least
 # min_hits times, never more than stale_s apart, becomes a scene object; something at its place that moved (moved_iou <= IoU < iou), looks
 # different, or a camera AI claim of its group restarts that clock. Objects unseen for forget_s are forgotten. Boxes over max_area never learnt.

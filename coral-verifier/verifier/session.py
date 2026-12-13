@@ -757,6 +757,12 @@ class ShortSighting:
         return best
 
 
+def _alive(d):
+    """0.5.1: a person box with the one-frame rule's evidence (the second look confirmed it, strong, tall): never a frozen object."""
+    return (d.get("second_look") == "confirmed" and float(d["score"]) >= _FZ["alive_score"]
+            and d["box"][3] - d["box"][1] >= _FZ["alive_h"])
+
+
 class Session:
     def __init__(self, cfg, wall_now=0.0):
         self.cfg = cfg
@@ -888,12 +894,13 @@ class Session:
         """0.3.65: person boxes already present in the episode's first frame that never moved are still objects (defaults.FROZEN): marked
         `frozen` and left out. The first frame's boxes are the reference; one seen moved (overlap below iou, at least moved_iou) leaves it.
         A frame where the camera's own AI says person (claim=person) switches it off for the rest of the episode: the 23-24 Nov false alarms
-        all started without one (heartbeat, pixel gate), and a camera that sees a person must never have it hidden as an object."""
+        all started without one (heartbeat, pixel gate), and a camera that sees a person must never have it hidden as an object.
+        0.5.1: a box that would confirm a person on its own (_alive) is never frozen and takes its reference with it: the first frame is its
+        own reference, so before this anyone already in view was hidden on it, and someone seen only there was lost."""
         if not _FZ["enabled"]:
             return detections
-        boxes = [tuple(d["box"]) for d in detections if d["cls"] == "person" and d["score"] >= self.cfg.cont_thr]
         if self.frozen_ref is None:
-            self.frozen_ref = boxes
+            self.frozen_ref = [tuple(d["box"]) for d in detections if d["cls"] == "person" and d["score"] >= self.cfg.cont_thr and not _alive(d)]
         if claim == "person":
             self.frozen_ref = []
         out, ref = [], self.frozen_ref
@@ -902,12 +909,12 @@ class Session:
                 b = tuple(d["box"])
                 best = max(ref, key=lambda r: iou(r, b))
                 o = iou(best, b)
-                if o >= _FZ["iou"]:
+                if o >= _FZ["iou"] and not _alive(d):
                     d["frozen"] = True
                     self.frozen_hits += 1
                     continue
                 if o >= _FZ["moved_iou"]:
-                    ref.remove(best)                                          # it moved: from now on it is an ordinary detection
+                    ref.remove(best)                                          # it moved, or is strong enough to be someone: an ordinary detection from now on
             out.append(d)
         return out
 

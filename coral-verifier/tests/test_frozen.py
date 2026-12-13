@@ -108,3 +108,47 @@ def test_second_look_never_raises_a_first_score_below_raise_min():
     d1 = {**d0, "score": SL._SL["raise_min"] + 0.05}
     out3, _ = SL.second_look(eng, IMG, [d1], CFG, {}, [], 200.0)                    # just above raise_min: raised as before
     assert out3[0]["second_look"] == "confirmed" and out3[0]["score"] > 0.65
+
+
+# ---- 0.5.1: a box strong enough to confirm on its own is never frozen ----
+# Live: someone at the bin by a patio door at night was seen in the episode's pre-roll frame only (0.92, re-checked, a third of the frame
+# tall), then went inside. The first frame is its own frozen reference (IoU 1.0), so that one frame was hidden and the alert vetoed.
+DOOR = (0.245, 0.229, 0.331, 0.531)
+FAST = S.Config().updated({"fast_confirm": True})
+
+
+def sl(score, box, status="confirmed"):
+    return {**p(score, box), "second_look": status}
+
+
+def test_someone_seen_only_in_the_pre_roll_frame_confirms():
+    s, seen = run([[sl(0.923, DOOR)]] + [[]] * 6, cfg=FAST)
+    assert not seen[0][0].get("frozen") and s.frozen_hits == 0
+    assert s.snapshot()["person"]["present"] and s.snapshot()["person"]["confirmed_by"] == "single"
+
+
+def test_someone_standing_still_from_the_first_frame_confirms():
+    s, seen = run([[sl(0.9, DOOR)]] * 6, cfg=FAST)
+    assert s.snapshot()["person"]["present"] and not any(d.get("frozen") for f in seen for d in f)
+
+
+def test_a_weak_first_frame_then_a_strong_re_checked_one_at_the_same_box_counts_from_then_on():
+    s, seen = run([[p(0.6, DOOR)], [p(0.6, DOOR)], [sl(0.88, DOOR)], [p(0.7, DOOR)], [p(0.7, DOOR)]], cfg=FAST)
+    assert [bool(f[0].get("frozen")) for f in seen] == [True, True, False, False, False]
+    assert s.snapshot()["person"]["present"]
+
+
+def test_still_objects_below_the_one_frame_bar_stay_frozen():
+    tiny = (0.561, 0.933, 0.593, 0.999)                                     # a small dark object at the frame border, re-checked at 0.87
+    short = (0.67, 0.53, 0.79, 0.74)                                        # a garden ornament, 0.21 tall, re-checked at 0.74
+    for frames in ([[sl(0.87, tiny)]] * 8, [[sl(0.74, short)]] * 8, [[sl(0.82, BIN, "size")]] * 8,
+                   [[sl(0.86, BIN, "lowered")]] * 8, [[p(0.88, BIN)]] * 8):
+        s, seen = run(frames, cfg=FAST)
+        assert not s.snapshot()["person"]["present"] and all(d.get("frozen") for f in seen for d in f)
+
+
+def test_a_strong_person_next_to_a_frozen_bin_leaves_the_bin_frozen():
+    walker = (0.5, 0.3, 0.6, 0.8)
+    s, seen = run([[p(0.88, BIN), sl(0.9, walker)]] * 4, cfg=FAST)
+    assert s.snapshot()["person"]["present"]
+    assert all(d.get("frozen") == (tuple(d["box"]) == BIN) or (not d.get("frozen") and tuple(d["box"]) != BIN) for f in seen for d in f)
