@@ -361,7 +361,7 @@ class App:
         st = self.coral.stats()
         r1 = lambda v: None if v is None else round(v, 1)
         return {"ok": st["coral"] == "ok", "version": VERSION,
-                "model": {"name": f"yolov9s_relu6_{self.size}_edgetpu", "input": self.size, "coral": st["coral"], **self.model_source()},
+                "model": {"name": f"yolov9s_relu6_{self.size}_edgetpu", "input": self.size, "coral": st["coral"], "clock": os.environ.get("EDGETPU_CLOCK", "std"), **self.model_source()},
                 "coral_ms": {"median": r1(st["infer"]["median"]), "p95": r1(st["infer"]["p95"]), "last": r1(st["last"])},
                 "stages": st["stages"], "dropped_stale": st["dropped_stale"], "t_clamped": self.t_clamped,
                 "resets": st["resets"], "queue_depth": st["queue_depth"],

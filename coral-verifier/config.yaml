@@ -19,6 +19,7 @@ options:
   token: ""
   port: 8750
   log_level: info
+  coral_max_clock: false
 schema:
   token: "password"
   port: "port"
@@ -26,14 +27,17 @@ schema:
   model_url: "str?"
   model_sha256: "str?"
   model_token: "password?"
+  coral_max_clock: "bool?"
 # Deliberately NOT set: privileged, full_access, apparmor: false, kernel_modules, gpio, udev, uart, devices (no iGPU, no /dev/dri), map.
 # usb: true -> Supervisor adds a cgroup rule for /dev/bus/usb (libusb access to the Coral, 1a6e:089a before firmware load, 18d1:9302 after).
 # host_network -> the API is reachable on the host's port (default 8750) by Scrypted and Home Assistant.
-# Only token, port, log_level and the optional model_url / model_sha256 / model_token are options. Every tuning value is an internal default (verifier/defaults.py), validated as shipped.
+# Only token, port, log_level, coral_max_clock and the optional model_url / model_sha256 / model_token are options. Every tuning value is an internal default (verifier/defaults.py), validated as shipped.
 # watchdog: Supervisor polls /v1/health (host_network: the container port 8750 is used as is). It only acts when the add-on's own "Watchdog" toggle is ON
 #   (Supervisor option watchdog: true, default OFF): then an unresponsive or exited container is restarted. The URL is fixed: if you change `port`, update it.
 # model_url / model_sha256 / model_token: optional, empty = the built-in model. An https URL of a compiled 512 Edge TPU model of the same family
 #   (17 classes), used only if the file's sha256 equals model_sha256; model_token is a bearer token for a private repository (GitHub: a
 #   fine-grained token with Contents: read, and an api.github.com/repos/<owner>/<repo>/contents/<path>?ref=<commit> URL). Downloaded once into
 #   /data/models; any problem -> the built-in model, reason in the log and /v1/health. Test a new model on the Coral before setting it here.
+# coral_max_clock (0.3.68): false (default) = the standard-clock Edge TPU runtime; true = the -max runtime (full clock): shorter invokes, more
+#   heat on the USB stick (keep it cooled). Read once at start: change it, then restart the add-on. /v1/health model.clock says which runs.
 # token: REQUIRED (schema "password", no default). The service refuses to start (exit 2, reason in the log) when it is empty.
