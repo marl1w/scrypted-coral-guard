@@ -110,7 +110,10 @@ textarea{width:100%;min-height:56px;margin-top:10px}
   padding:10px 16px calc(10px + env(safe-area-inset-bottom))}
 .vbar>*{max-width:900px;margin-left:auto;margin-right:auto}
 .vbar .vbtns{margin-top:0;margin-bottom:0}
-#vBody{padding-bottom:170px}
+#vBody{padding-bottom:230px}
+#vaBar{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.vnav{display:grid;grid-template-columns:1fr auto 1fr;gap:10px;align-items:center;margin-top:8px}.vnav button{justify-content:center;min-height:44px}.vnav .prog{text-align:center;min-width:72px}
+.vbtns button:disabled{opacity:.45;cursor:default}
 .prog{font-weight:500}
 /* dashboard */
 .seg{display:inline-flex;border:1px solid var(--line);border-radius:18px;overflow:hidden}
@@ -130,7 +133,8 @@ svg.chart text{fill:var(--mut);font-size:9px}
    below; Skip, Previous and the note are desktop-only (the keyboard shortcuts stay) */
 @media (max-width:600px){
   #vaView .bar{padding:6px 12px}
-  #vBody{padding:0 12px 150px}
+  #vBody{padding:0 12px 220px}
+  .vnav{margin-top:6px}.vnav button{min-height:52px;font-size:16px}
   #vaView .frames{grid-template-columns:1fr 1fr;gap:6px;margin-top:8px}
   #vaView .frames>div:nth-child(2){grid-column:1/3;order:-1}
   #vaView .frames .mut{font-size:11px}
@@ -141,13 +145,27 @@ svg.chart text{fill:var(--mut);font-size:9px}
   .vbar .vbtns.four .t-empty,.vbar .vbtns.four .t-ok{grid-column:span 3}                           /* phones: Person Vehicle Animal / Empty Confirm */
   .vbar .vsub,#vNote,.kh{display:none}
 }
+/* dataset (0.4.0) */
+.dgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px}
+.dcard{padding:6px}.dcard .chips{margin:6px 0 2px}
+.dsl{padding-top:0;gap:6px 8px}
+.chip.k-person{color:var(--person)}.chip.k-negative,.chip.k-scene_object{color:var(--warn)}.chip.human{color:var(--ok)}
+#dsDetail{position:fixed;inset:0;background:var(--bg);overflow:auto;z-index:10;padding:8px 16px 32px;display:none}#dsDetail.on{display:block}
+.dwrap{display:grid;grid-template-columns:minmax(0,2fr) minmax(260px,1fr);gap:16px;align-items:start}
+.dbig{user-select:none;-webkit-user-select:none;cursor:crosshair;touch-action:pan-y}.dbig.draw{touch-action:none;outline:2px dashed var(--primary-color)}
+.dbig img{-webkit-user-drag:none}
+.dpanel h3{margin:12px 0 4px}.dpanel .lbl{margin:4px 0}
+button.pri{background:var(--dark-primary-color);border-color:var(--dark-primary-color);color:#fff}
+button.danger{color:var(--bad);border-color:var(--bad)}
+.kv td{white-space:normal;word-break:break-all;padding:6px 10px}.kv td:first-child{color:var(--mut);white-space:nowrap}
+@media (max-width:700px){.dwrap{grid-template-columns:1fr}.dgrid{grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:6px}}
 </style>
 </head>
 <body>
 <header>
 <div class="appbar"><svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 8.7 8 10.2 4.6-1.5 8-5.2 8-10.2V5z" fill="#ff7f50" stroke="#d65c34" stroke-width=".9" stroke-linejoin="round"/><circle cx="11.4" cy="10.6" r="3.9" fill="#ff7f50" stroke="#fff" stroke-width="1.9"/><circle cx="11.4" cy="10.6" r="1.25" fill="#fff"/><path d="m14.2 13.4 3 3" stroke="#fff" stroke-width="1.9" stroke-linecap="round"/></svg>
 <h1>Coral Guard <span class="mut" id="ver">v__VERSION__</span></h1><span class="mut" id="stat"></span></div>
-<nav role="tablist"><button id="tEv" role="tab" aria-selected="true">Events</button><button id="tVa" role="tab" aria-selected="false">Validate</button><button id="tSu" role="tab" aria-selected="false">Summary</button></nav>
+<nav role="tablist"><button id="tEv" role="tab" aria-selected="true">Events</button><button id="tVa" role="tab" aria-selected="false">Validate</button><button id="tSu" role="tab" aria-selected="false">Summary</button><button id="tDs" role="tab" aria-selected="false">Dataset</button></nav>
 </header>
 
 <div id="evView">
@@ -166,7 +184,14 @@ svg.chart text{fill:var(--mut);font-size:9px}
   <main id="suBody"></main>
 </div>
 
+<div id="dsView" hidden>
+  <div class="bar" id="dsBar"></div>
+  <div id="dsStats"></div>
+  <main><div class="dgrid" id="dsGrid"></div><button class="more" id="dsMore" hidden>Load more</button><div class="empty" id="dsEmpty" hidden>No frames</div></main>
+</div>
+
 <div id="detail"></div>
+<div id="dsDetail"></div>
 <script>
 "use strict";
 const $=s=>document.querySelector(s), E=(t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!=null)e.textContent=h;return e};
@@ -257,36 +282,53 @@ async function openDetail(id){
 
 /* ---------- validate (annotation mode): no question, just what the frames show; the server derives the label from it (truth) ---------- */
 const CLS=[["person","Person","p"],["vehicle","Vehicle","v"],["animal","Animal","a"]];   // what is in the frames: any combination, or Empty
-const V={cur:null,pre:null,hist:[],remaining:0,last:null,sel:new Set(),touched:false};
-function vq(after){const p=fparams("va");if(after)p.set("after",after);return p}
-const vFetch=after=>j(`${API}/next?${vq(after)}`);
+const V={cur:null,pre:null,hist:[],remaining:0,last:null,sel:new Set(),touched:false,all:false,pos:0,total:0,pend:new Map(),changing:false};
+function vq(after,before){const p=fparams("va");if(after)p.set("after",after);if(before)p.set("before",before);if(V.all)p.set("labelled","true");return p}
+const vFetch=(after,before)=>j(`${API}/next?${vq(after,before)}`);
 function vPrefetch(m){V.pre=null;vFetch(m.id).then(n=>{V.pre={after:m.id,r:n};if(n.item)framesOf(n.item).forEach(f=>{new Image().src=`${API}/${eid(n.item.id)}/${f.name}.jpg`})}).catch(()=>{})}
+function vStash(){const m=V.cur;if(!m)return;const n=$("#vNote");                 // a choice not confirmed yet survives Previous/Next (0.4.0); nothing is ever sent by navigating
+  if(V.touched||(n&&n.value))V.pend.set(m.id,{sel:[...V.sel],touched:V.touched,changing:V.changing,note:n?n.value:""});else V.pend.delete(m.id)}
+function vShow(r,labelled){V.remaining=r.remaining;V.pos=r.position||0;V.total=r.total||0;if(labelled&&!V.all&&V.pos){V.pos--;V.total--}
+  V.cur=r.item;vRender();if(r.item)vPrefetch(r.item)}
 async function vLoad(after,labelled){
   let r;
-  if(after&&V.pre&&V.pre.after===after){r={...V.pre.r};if(labelled)r.remaining=Math.max(0,r.remaining-1)}else r=await vFetch(after);
+  if(after&&V.pre&&V.pre.after===after){r={...V.pre.r};if(labelled)r.remaining=Math.max(0,r.remaining-1)}else{r=await vFetch(after);labelled=false}
   V.pre=null;
-  if(!r.item&&after&&r.remaining>0)r=await vFetch(null);                      // reached the end: wrap around to the skipped ones
-  V.remaining=r.remaining;V.cur=r.item;vRender();if(r.item)vPrefetch(r.item)}
+  if(!r.item&&after&&r.total>0){r=await vFetch(null);labelled=false}             // reached the end: wrap around to the skipped ones
+  vShow(r,labelled)}
+function vVerdict(m){return(m.truth?m.truth.split("+").join(" + "):"")+(m.truth?" ("+(LABELS[m.label]||m.label)+")":LABELS[m.label]||m.label)}
 function vRender(){
   const b=$("#vBody");b.replaceChildren();$("#vProg").textContent=V.remaining+" left";const m=V.cur;
   if(!m){b.appendChild(E("div","empty","Nothing left to review"));return}
   const ch=E("div","chips vmeta");ch.appendChild(E("span","mut",dn(m)+" - "+fmtT(m.start_ms)+" - "+fmtD(m.start_ms,m.end_ms)));b.appendChild(ch);
   const bar=E("div","vbar");                                                  // fixed at the bottom, so frames and answer share one screen
-  const row=E("div","vbtns four");row.id="vRow";bar.appendChild(row);
-  V.touched=false;V.sel=new Set(m.truth&&m.truth!=="empty"?m.truth.split("+"):[]);vButtons();
-  if(!m.truth)vSeen(m).then(c=>{if(V.cur===m&&!V.touched){V.sel=c;vButtons()}});        // pre-set with what Coral's boxes show
-  const sub=E("div","vsub");sub.appendChild(btn("","Skip (S)","next",vSkip));sub.appendChild(btn("","Previous","prev",vBack));bar.appendChild(sub);b.appendChild(bar);
+  const row=E("div","vbtns four");row.id="vRow";V.row=row;bar.appendChild(row);
+  const p=V.pend.get(m.id);V.changing=false;V.touched=false;
+  if(p){V.sel=new Set(p.sel);V.touched=p.touched;V.changing=p.changing}else V.sel=new Set();
+  vButtons();
+  if(!m.label&&!p)vSeen(m).then(c=>{if(V.cur===m&&!V.touched){V.sel=c;vButtons()}});        // pre-set with what Coral's boxes show
+  const nav=E("div","vnav");nav.appendChild(btn("","Previous","prev",vBack));nav.appendChild(E("span","prog",(V.pos?V.pos:"–")+" / "+V.total));
+  const nx=btn("","Next","next",vSkip);nav.appendChild(nx);bar.appendChild(nav);b.appendChild(bar);
   const shown=framesOf(m).slice(0,3);
   const fr=E("div","frames");for(const f of shown){const col=E("div");col.appendChild(frameBox(m.id,f,"big",null,null,()=>exChip(ch)));col.appendChild(E("div","mut",f.role));fr.appendChild(col)}b.appendChild(fr);
-  const note=E("textarea");note.id="vNote";note.placeholder="Note (optional)";note.value=m.label_note||"";b.appendChild(note)}
-function vButtons(){                                                           // Person / Vehicle / Animal toggles, Empty, Confirm
-  const row=$("#vRow");if(!row)return;row.replaceChildren();
+  let sx=null,sy=0;                                                           // swipe on the frames: left = next, right = previous
+  fr.addEventListener("touchstart",e=>{const t=e.changedTouches[0];sx=t.clientX;sy=t.clientY},{passive:true});
+  fr.addEventListener("touchend",e=>{if(sx==null)return;const t=e.changedTouches[0],dx=t.clientX-sx,dy=t.clientY-sy;sx=null;
+    if(Math.abs(dx)>60&&Math.abs(dx)>1.5*Math.abs(dy)){if(dx<0)vSkip();else vBack()}},{passive:true});
+  const note=E("textarea");note.id="vNote";note.placeholder="Note (optional)";note.value=p?p.note:m.label_note||"";b.appendChild(note)}
+function vButtons(){                                                           // Person / Vehicle / Animal toggles, Empty, Confirm; a validated entry: its verdict and Change
+  const row=V.row;if(!row)return;row.replaceChildren();const m=V.cur;
+  if(m&&m.label&&!V.changing){row.className="vbtns";const v=E("div","chips");v.appendChild(E("span","chip "+m.label,"Validated: "+vVerdict(m)+(m.auto?" · auto":"")));row.appendChild(v);
+    const c=btn("t-change","Change","close",vChange);c.appendChild(E("span","kh"," · C"));c.title="Key C: enter the right answer again";row.appendChild(c);return}
+  row.className="vbtns four";const none=V.changing&&!V.touched;                // Change: nothing selected until the user chooses
   for(const[c,l,k]of CLS){const on=V.sel.has(c);const x=btn("tg t-"+c+(on?" on":""),l,on?"check":null,()=>vToggle(c));x.title="Key "+k.toUpperCase();x.setAttribute("aria-pressed",String(on));row.appendChild(x)}
-  const em=btn("tg t-empty"+(V.sel.size?"":" on"),"Empty",V.sel.size?null:"check",()=>{V.touched=true;V.sel.clear();vButtons()});em.title="Key E";em.setAttribute("aria-pressed",String(!V.sel.size));row.appendChild(em);
-  const ok=btn("pri t-ok","Confirm",null,vConfirm);ok.appendChild(E("span","kh","\u00a0\u00b7 Y"));ok.title="Key Y or Enter";row.appendChild(ok)}
+  const eon=!V.sel.size&&!none;const em=btn("tg t-empty"+(eon?" on":""),"Empty",eon?"check":null,vEmpty);em.title="Key E";em.setAttribute("aria-pressed",String(eon));row.appendChild(em);
+  const ok=btn("pri t-ok","Confirm",null,vConfirm);ok.appendChild(E("span","kh"," · Y"));ok.title="Key Y or Enter";if(none)ok.disabled=true;row.appendChild(ok)}
 function vToggle(c){V.touched=true;if(V.sel.has(c))V.sel.delete(c);else V.sel.add(c);vButtons()}
+function vEmpty(){V.touched=true;V.sel.clear();vButtons()}
+function vChange(){V.changing=true;V.touched=false;V.sel=new Set();vButtons()}
 const vTruth=()=>CLS.map(x=>x[0]).filter(c=>V.sel.has(c)).join("+")||"empty";
-function vConfirm(){vAnswer(vTruth())}
+function vConfirm(){const m=V.cur;if(!m||(m.label&&!V.changing)||(V.changing&&!V.touched))return;vAnswer(vTruth())}
 async function vSeen(m){                                                        // classes with a clear box in the stored frames (not rejected, not a known look-alike, not too small/big)
   const out=new Set();
   await Promise.all(framesOf(m).slice(0,3).map(f=>j(`${API}/${eid(m.id)}/${f.name}.json`).then(s=>{for(const d of s.detections||[])
@@ -294,14 +336,20 @@ async function vSeen(m){                                                        
   return out}
 async function vAnswer(truth){
   const m=V.cur;if(!m)return;const n=$("#vNote");
-  await post(`${API}/${eid(m.id)}/label`,{truth,note:n&&n.value?n.value:null});
-  V.hist.push(m.id);await vLoad(m.id,!m.label)}
-function vSkip(){if(V.cur)vLoad(V.cur.id,false)}
-async function vBack(){const id=V.hist.pop();if(!id)return;const m=await j(`${API}/${eid(id)}`);V.cur=m;V.pre=null;vRender();vPrefetch(m)}
+  await post(`${API}/${eid(m.id)}/label`,{truth,note:n&&n.value?n.value:null});      // a changed verdict overwrites the old one (kept in the episode's label history)
+  V.pend.delete(m.id);V.hist.push(m.id);await vLoad(m.id,!m.label)}
+function vSkip(){if(!V.cur)return;vStash();V.hist.push(V.cur.id);vLoad(V.cur.id,false)}
+async function vBack(){                                                         // the entry shown before this one, else the previous one in the walk
+  vStash();const id=V.hist.pop();
+  if(id){const m=await j(`${API}/${eid(id)}`);const r=await vFetch(null,null).catch(()=>null);V.pre=null;
+    V.cur=m;V.remaining=r?r.remaining:V.remaining;V.pos=0;if(r)V.total=r.total;vRender();vPrefetch(m);return}
+  if(!V.cur)return;const r=await vFetch(null,V.cur.id);if(r.item){V.pre=null;vShow(r,false)}}
 document.addEventListener("keydown",e=>{
   if(TAB!=="va"||e.metaKey||e.ctrlKey||e.altKey||$("#detail").classList.contains("on")||/^(INPUT|TEXTAREA|SELECT)$/.test((e.target.tagName||"")))return;   // Cmd/Ctrl+V is paste, not Vehicle
   const k=e.key.toLowerCase(),t=CLS.find(x=>x[2]===k);if(!V.cur)return;
-  if(k==="y"||k==="enter"){e.preventDefault();vConfirm()}else if(t)vToggle(t[0]);else if(k==="e"){V.touched=true;V.sel.clear();vButtons()}else if(k==="s"||k==="arrowright")vSkip();else if(k==="arrowleft")vBack()});
+  if(k==="s"||k==="arrowright"){vSkip();return}if(k==="arrowleft"){vBack();return}
+  if(V.cur.label&&!V.changing){if(k==="c")vChange();return}                    // a validated entry: only Change
+  if(k==="y"||k==="enter"){e.preventDefault();vConfirm()}else if(t)vToggle(t[0]);else if(k==="e")vEmpty()});
 
 function more(sel,got,limit,off,total){$(sel).hidden=got<limit||off>=total||total===0}      // no button when the list is empty, short, or fully loaded
 
@@ -376,7 +424,7 @@ function hashWrite(){const p=new URLSearchParams();p.set("t",TAB);for(const k in
 function hashRead(){let p;try{p=new URLSearchParams(String(location.hash||"").replace(/^#/,""))}catch(e){return}
   for(const[k,v]of p){const m=/^(f|ev|va|re|su)\.(camera|category|outcome|label|period|from|to)$/.exec(k);if(!m)continue;      // f.*; ev./va./re./su.: links from before the shared filter
     if(m[2]==="period"&&!PER[v])continue;if((m[2]==="from"||m[2]==="to")&&!/^\d{4}-\d{2}-\d{2}$/.test(v))continue;FILTER[m[2]]=v}
-  const t=p.get("t")==="re"?"ev":p.get("t");if(TABS.includes(t))TAB=t}
+  const t=p.get("t")==="re"?"ev":p.get("t");if(TABS.includes(t)||t==="ds")TAB=t}
 const MENUS={};
 function filterMenu(t,mount){
   const wrap=E("div","toolbar"),w=E("div","fwrap"),btn=E("button",""),dot=E("span","fdot"),state=E("span","fstate"),menu=E("div","menu");
@@ -410,15 +458,126 @@ function filterMenu(t,mount){
   api.close=close;api.btn=btn;return api}
 function refreshTab(t){if(t==="ev")load(true);else if(t==="va"){V.hist=[];V.pre=null;vLoad(null,false)}else suLoad();for(const k of TABS)MENUS[k]&&MENUS[k].paint()}
 
+/* ---------- dataset (0.4.0): the training frames, reviewed and relabelled by hand (API.md "Training dataset") ---------- */
+const DAPI="v1/dataset",DPAGE=60;
+const L17=["person","bicycle","car","motorcycle","airplane","bus","train","truck","boat","bird","cat","dog","horse","sheep","cow","elephant","bear"];      // the model's class indexes
+const LCOL=["#ef4444","#0ea5e9","#3b82f6","#6366f1","#8b5cf6","#2563eb","#7c3aed","#1d4ed8","#06b6d4","#84cc16","#22c55e","#10b981","#a3e635","#65a30d","#16a34a","#15803d","#4d7c0f"];
+const KINDS=[["person","p"],["negative","n"],["scene_object",""],["empty","e"]],SPLITS=["train","val","test"];
+const DSF={camera:"",kind:"",source:"",split:"",label_source:"",light:"",from:"",to:""};
+const DS={items:[],ids:new Set(),cards:new Map(),total:0,offset:0,cur:-1,row:null,draw:false,armDel:false,busy:false,seq:0,msg:""};
+const camName=c=>{const m=CAMS.find(x=>x.camera===c);return m?dn(m):c||"-"};
+const fmtB=b=>{b=Number(b)||0;return b>=1073741824?(b/1073741824).toFixed(2)+" GB":b>=1048576?(b/1048576).toFixed(1)+" MB":Math.round(b/1024)+" KB"};
+const words=s=>String(s).replace(/_/g," ");
+function dsParams(){const p=new URLSearchParams();for(const k of["camera","kind","source","split","label_source","light"])if(DSF[k])p.set(k,DSF[k]);
+  if(DSF.from)p.set("from",new Date(DSF.from+"T00:00:00").getTime());if(DSF.to)p.set("to",new Date(DSF.to+"T23:59:59.999").getTime());
+  p.set("order","newest");p.set("labels","1");return p}
+function dsOpts(s,label,opts,val){s.replaceChildren();const a=E("option","",label+": all");a.value="";s.appendChild(a);
+  for(const v of opts){const o=E("option","",Array.isArray(v)?v[1]:words(v));o.value=Array.isArray(v)?v[0]:v;s.appendChild(o)}s.value=val}
+function dsBar(){const b=$("#dsBar");if(b.children.length)return;
+  const add=(id,label,opts)=>{const s=E("select");s.id="dsf-"+id;s.setAttribute("aria-label",label);dsOpts(s,label,opts,DSF[id]);s.onchange=()=>{DSF[id]=s.value;dsLoad(true)};b.appendChild(s)};
+  add("camera","Camera",[]);add("kind","Kind",KINDS.map(k=>k[0]));add("source","Source",["verifier","journal","nvr","upload"]);add("split","Split",SPLITS);
+  add("label_source","Labels",["model","verifier","human"]);add("light","Light",["day","night"]);
+  for(const k of["from","to"]){const i=E("input");i.type="date";i.setAttribute("aria-label",k==="from"?"From":"To");i.title=k==="from"?"From":"To";i.onchange=()=>{DSF[k]=i.value;dsLoad(true)};b.appendChild(i)}
+  b.appendChild(btn("","Reset","close",()=>{for(const k in DSF)DSF[k]="";for(const el of b.children)if(el.tagName!=="BUTTON")el.value="";dsLoad(true)}))}
+function dsStats(r){const s=$("#dsStats");s.replaceChildren();if(r.enabled===false)return;
+  const top=E("div","recap"),add=(v,l,c)=>{const k=E("span","rc"+(c?" "+c:""));k.appendChild(E("b","",String(v)));k.appendChild(E("span","",l));top.appendChild(k)};
+  add(r.frames,"frames");add(fmtB(r.bytes)+" / "+fmtB(r.max_bytes),r.over_cap?"over the cap":"size / cap",r.over_cap?"bad":"");
+  add(r.captured||0,"captured");add(r.evicted||0,"evicted");add(r.duplicates||0,"duplicates");add((r.dropped||0)+" / "+(r.skipped_full||0),"queue full / store full",r.dropped||r.skipped_full?"warn":"");if(r.queue)add(r.queue,"queued");
+  s.appendChild(top);
+  const line=(title,obj)=>{const d=E("div","recap dsl");d.appendChild(E("span","mut",title));for(const[k,v]of Object.entries(obj||{}).sort((a,b)=>b[1]-a[1]))d.appendChild(E("span","chip",words(k)+" "+v));if(d.children.length>1)s.appendChild(d)};
+  line("Kind",r.by_kind);line("Source",r.by_source);line("Split",r.by_split);line("Labels",r.by_label_source);line("Light ("+(r.day_night==="sun+infrared"?"sun and infrared":"infrared only")+")",r.by_light)}
+async function dsLoad(reset){
+  const my=reset?++DS.seq:DS.seq;
+  if(reset){DS.items=[];DS.ids=new Set();DS.cards=new Map();DS.offset=0;DS.total=0;$("#dsGrid").replaceChildren()}
+  const p=dsParams();p.set("limit",DPAGE);p.set("offset",DS.offset);
+  try{const r=await j(`${DAPI}?${p}`);if(my!==DS.seq)return;                      // a newer filter has been chosen meanwhile
+    DS.total=r.total||0;DS.offset+=r.items.length;
+    if(reset){dsStats(r);const c=$("#dsf-camera");if(c&&c.tagName==="SELECT")dsOpts(c,"Camera",Object.keys(r.by_camera||{}).sort().map(x=>[x,camName(x)]),DSF.camera)}
+    for(const it of r.items){if(DS.ids.has(it.id))continue;DS.ids.add(it.id);DS.items.push(it);const c=dsCard(it);DS.cards.set(it.id,c);$("#dsGrid").appendChild(c)}
+    more("#dsMore",r.items.length,DPAGE,DS.offset,DS.total);$("#dsEmpty").hidden=DS.items.length>0;
+    $("#dsEmpty").textContent=r.enabled===false?"Dataset "+(r.reason||"disabled")+": see the add-on option dataset_enabled":"No frames";$("#stat").textContent=DS.total+" frames"}
+  catch(e){$("#stat").textContent="error: "+e.message}}
+function bxAt(a,b,c,e,col,text){const r=E("div","bx");r.style.left=(a*100)+"%";r.style.top=(b*100)+"%";r.style.width=((c-a)*100)+"%";r.style.height=((e-b)*100)+"%";r.style.borderColor=col;
+  if(text){const t=E("span","bl",text);t.style.background=col;r.appendChild(t)}return r}
+function dsBoxes(it){const o=E("div","ov");                                        // label boxes (YOLO cx cy w h) solid, the boxes a negative left out dashed with the reason
+  for(const[c,cx,cy,w,h]of it.labels||[])o.appendChild(bxAt(cx-w/2,cy-h/2,cx+w/2,cy+h/2,LCOL[c]||"#fff",L17[c]||String(c)));
+  for(const d of it.dropped||[]){const[a,b,c,e]=d.box||[0,0,0,0],r=bxAt(a,b,c,e,"#9ca3af",d.cls+" "+Number(d.score).toFixed(2)+" · "+words(d.why));r.style.borderStyle="dashed";o.appendChild(r)}
+  return o}
+function dsImg(it,cls){const w=E("div",cls),img=E("img");img.loading="lazy";img.decoding="async";img.draggable=false;img.alt=words(it.kind);img.src=`${DAPI}/${eid(it.id)}.jpg`;w.appendChild(img);w.appendChild(dsBoxes(it));return w}
+function dsChips(it){const ch=E("div","chips");ch.appendChild(E("span","chip k-"+it.kind,words(it.kind)));ch.appendChild(E("span","chip"+(it.label_source==="human"?" human":""),it.label_source));
+  if(it.light)ch.appendChild(E("span","chip",it.light));if(it.split!=="train")ch.appendChild(E("span","chip",it.split));return ch}
+function dsCard(it){const c=E("div","card dcard");c.appendChild(dsImg(it,"th"));c.appendChild(dsChips(it));c.appendChild(E("div","mut",camName(it.camera)+" · "+fmtT(it.ts)));
+  c.onclick=()=>dsOpen(DS.items.indexOf(it));return c}
+async function dsOpen(i){if(i<0||i>=DS.items.length)return;const it=DS.items[i];DS.cur=i;DS.armDel=false;DS.msg="";
+  try{DS.row=await j(`${DAPI}/${eid(it.id)}`)}catch(e){DS.row={...it};DS.msg="error: "+e.message}dsRender()}
+function dsClose(){$("#dsDetail").classList.remove("on");DS.row=null;DS.draw=false;
+  j(`${DAPI}?limit=0`).then(dsStats).catch(()=>{})}                               // the counts after the changes; the grid is already up to date
+async function dsStep(n){let i=DS.cur+n;if(i>=DS.items.length&&DS.offset<DS.total)await dsLoad(false);
+  if(i<0||i>=DS.items.length){DS.msg=i<0?"This is the first frame":"No more frames";return dsRender()}dsOpen(i)}
+function dsSync(row){const k=DS.items.findIndex(x=>x.id===row.id);if(k<0)return;const it=Object.assign(DS.items[k],row),old=DS.cards.get(row.id),nw=dsCard(it);
+  DS.cards.set(row.id,nw);if(old&&old.parentNode)old.parentNode.replaceChild(nw,old)}
+async function dsPost(body,advance){const r=DS.row;if(!r||DS.busy)return;DS.busy=true;
+  try{DS.row=await post(`${DAPI}/${eid(r.id)}`,body);dsSync(DS.row);DS.msg="";DS.busy=false;if(advance)return dsStep(1)}catch(e){DS.msg="error: "+e.message}
+  DS.busy=false;dsRender()}
+const dsLabels=()=>(DS.row.labels||[]).map(l=>l.slice(0,5));
+async function dsDelete(){const r=DS.row;if(!r||DS.busy)return;DS.busy=true;DS.armDel=false;
+  try{await j(`${DAPI}/${eid(r.id)}`,{method:"DELETE"})}catch(e){DS.busy=false;DS.msg="error: "+e.message;return dsRender()}
+  DS.busy=false;const k=DS.items.findIndex(x=>x.id===r.id),c=DS.cards.get(r.id);if(c&&c.parentNode)c.parentNode.removeChild(c);
+  DS.items.splice(k,1);DS.cards.delete(r.id);DS.total=Math.max(0,DS.total-1);DS.offset=Math.max(0,DS.offset-1);$("#dsEmpty").hidden=DS.items.length>0;$("#stat").textContent=DS.total+" frames";
+  if(k<DS.items.length)dsOpen(k);else if(DS.offset<DS.total){await dsLoad(false);dsOpen(k)}else if(k>0)dsOpen(k-1);else dsClose()}
+function dsDraw(w){                                                             // drag on the image adds a person box (mouse always; touch after "Add box")
+  let s=null,tmp=null;const at=e=>{const b=w.getBoundingClientRect();return[Math.min(1,Math.max(0,(e.clientX-b.left)/b.width)),Math.min(1,Math.max(0,(e.clientY-b.top)/b.height))]};
+  w.addEventListener("pointerdown",e=>{if(e.button||!(e.pointerType==="mouse"||DS.draw))return;e.preventDefault();s=at(e);w.setPointerCapture(e.pointerId);tmp=bxAt(s[0],s[1],s[0],s[1],LCOL[0],"person");tmp.style.borderStyle="dashed";w.appendChild(tmp)});
+  w.addEventListener("pointermove",e=>{if(!s)return;const p=at(e);tmp.style.left=Math.min(s[0],p[0])*100+"%";tmp.style.top=Math.min(s[1],p[1])*100+"%";tmp.style.width=Math.abs(p[0]-s[0])*100+"%";tmp.style.height=Math.abs(p[1]-s[1])*100+"%"});
+  const end=e=>{if(!s)return;const p=at(e),a=s;s=null;tmp.remove();if(e.type==="pointercancel")return;
+    const bw=Math.abs(p[0]-a[0]),bh=Math.abs(p[1]-a[1]);if(bw<0.01||bh<0.01)return;                    // a click, not a box
+    DS.draw=false;dsPost({labels:[...dsLabels(),[0,(a[0]+p[0])/2,(a[1]+p[1])/2,bw,bh]]})};
+  w.addEventListener("pointerup",end);w.addEventListener("pointercancel",end)}
+function dsRender(){const r=DS.row,d=$("#dsDetail");if(!r)return;d.replaceChildren();d.classList.add("on");
+  const top=E("div","toolbar");top.appendChild(btn("","Back","close",dsClose));top.appendChild(btn("","Previous","prev",()=>dsStep(-1)));top.appendChild(btn("","Next","next",()=>dsStep(1)));
+  top.appendChild(E("span","mut",(DS.cur+1)+" / "+DS.total+" · keys ← → H confirm, P N E kind, B add box, D delete"));d.appendChild(top);
+  d.appendChild(E("h2","",camName(r.camera)+" - "+fmtT(r.ts)));
+  const wrap=E("div","dwrap"),big=dsImg(r,"big dbig"+(DS.draw?" draw":""));dsDraw(big);wrap.appendChild(big);
+  const pn=E("div","dpanel");wrap.appendChild(pn);d.appendChild(wrap);
+  if(DS.msg)pn.appendChild(E("div","chip ex",DS.msg));
+  pn.appendChild(dsChips(r));
+  const ok=btn("pri","Confirm labels","check",()=>dsPost({},true));ok.appendChild(E("span","kh"," · H"));ok.title="Marks the labels as checked by a person (label_source human) and opens the next frame";
+  pn.appendChild(E("div","lbl")).appendChild(ok);
+  pn.appendChild(E("h3","","Kind"));const kd=E("div","lbl");for(const[k,key]of KINDS){const b=btn(k===r.kind?"on":"",words(k)+(key?" ("+key.toUpperCase()+")":""),null,()=>dsPost({kind:k}));kd.appendChild(b)}pn.appendChild(kd);
+  pn.appendChild(E("h3","","Boxes"));const bx=E("div","lbl");
+  dsLabels().forEach((l,i)=>{const c=E("span","fchip");const dot=E("span","dot");dot.style.background=LCOL[l[0]]||"#fff";c.appendChild(dot);c.appendChild(E("span","",(L17[l[0]]||l[0])+" "+(i+1)));
+    const x=E("button","fx");x.appendChild(icon("close"));x.setAttribute("aria-label","Delete box "+(i+1));x.onclick=()=>dsPost({labels:dsLabels().filter((_,k)=>k!==i)});c.appendChild(x);bx.appendChild(c)});
+  if(!dsLabels().length)bx.appendChild(E("span","mut","no boxes"));pn.appendChild(bx);
+  const ad=btn(DS.draw?"on":"",DS.draw?"Drag on the image…":"Add person box (B)",null,()=>{DS.draw=!DS.draw;dsRender()});ad.title="With a mouse you can also drag on the image directly";pn.appendChild(E("div","lbl")).appendChild(ad);
+  pn.appendChild(E("h3","","Split"));const sp=E("div","lbl");for(const s of SPLITS)sp.appendChild(btn(s===r.split?"on":"",s,null,()=>dsPost({split:s})));pn.appendChild(sp);
+  const del=E("div","lbl");
+  if(DS.armDel){del.appendChild(E("span","","Delete this frame for good?"));del.appendChild(btn("danger","Delete (D)",null,dsDelete));del.appendChild(btn("","Cancel",null,()=>{DS.armDel=false;dsRender()}))}
+  else del.appendChild(btn("danger","Delete frame (D)",null,()=>{DS.armDel=true;dsRender()}));
+  pn.appendChild(E("h3","","Frame"));pn.appendChild(del);
+  const kv=E("table","kv");for(const[k,v]of Object.entries(r)){if(k==="labels")continue;const tr=kv.insertRow();tr.insertCell().textContent=k;
+    tr.insertCell().textContent=k==="dropped"?(v||[]).map(x=>`${x.cls} ${x.score} ${words(x.why)}`).join("; "):/_ms$|^ts$/.test(k)&&v?fmtT(v):k==="bytes"?fmtB(v):v==null?"-":String(v)}
+  pn.appendChild(kv)}
+document.addEventListener("keydown",e=>{
+  if(TAB!=="ds"||!$("#dsDetail").classList.contains("on")||e.metaKey||e.ctrlKey||e.altKey||/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName||""))return;
+  const k=e.key.toLowerCase();
+  if(DS.armDel){if(k==="d"||k==="enter")dsDelete();else if(k==="escape"){DS.armDel=false;dsRender()}else return;e.preventDefault();return}
+  const kind=KINDS.find(x=>x[1]&&x[1]===k);
+  if(k==="arrowright")dsStep(1);else if(k==="arrowleft")dsStep(-1);else if(k==="escape")dsClose();else if(k==="h")dsPost({},true);
+  else if(k==="d"){DS.armDel=true;dsRender()}else if(kind)dsPost({kind:kind[0]});else if(k==="b"){DS.draw=!DS.draw;dsRender()}else return;
+  e.preventDefault()});
+function dsShow(){dsBar();dsLoad(true)}
+
 /* ---------- tabs ---------- */
-const VIEWS={ev:"#evView",va:"#vaView",su:"#suView"},BTN={ev:"#tEv",va:"#tVa",su:"#tSu"};
+const VIEWS={ev:"#evView",va:"#vaView",su:"#suView",ds:"#dsView"},BTN={ev:"#tEv",va:"#tVa",su:"#tSu",ds:"#tDs"};
 function tab(n){TAB=n;hashWrite();for(const k in VIEWS){$(VIEWS[k]).hidden=k!==n;$(BTN[k]).setAttribute("aria-selected",String(k===n))}
-  if(n==="va"){V.pre=null;vLoad(null,false)}else if(n==="su")suLoad();else load(true)}
-function refresh(){if(TAB==="ev")load(true);else if(TAB==="va")vLoad(null,false);else suLoad()}
+  if(n==="va"){V.pre=null;vLoad(null,false)}else if(n==="su")suLoad();else if(n==="ds")dsShow();else load(true)}
+function refresh(){if(TAB==="ev")load(true);else if(TAB==="va")vLoad(null,false);else if(TAB==="ds")dsLoad(true);else suLoad()}
 for(const k in BTN)$(BTN[k]).onclick=()=>tab(k);
-$("#more").onclick=()=>load(false);
+$("#more").onclick=()=>load(false);$("#dsMore").onclick=()=>dsLoad(false);
 hashRead();
 for(const t of TABS)MENUS[t]=filterMenu(t,$("#"+t+"Bar"));
+{const a=btn("","Include validated",null,()=>{V.all=!V.all;a.className=V.all?"on":"";a.setAttribute("aria-pressed",String(V.all));V.hist=[];V.pre=null;vLoad(null,false)});
+ a.setAttribute("aria-pressed","false");a.title="Also walk through entries already validated, to change a verdict";$("#vaBar").appendChild(a)}          // 0.4.0
 cams().then(()=>{for(const t of TABS)MENUS[t].paint()});
 tab(TAB);
 </script>

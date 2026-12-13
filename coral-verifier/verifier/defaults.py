@@ -93,7 +93,7 @@ JOURNAL = {
     "auto_validate": True,          # label repeat empty frames `correct` without asking (autovalidate.py)
     "auto_det_min": 0.25,           # a box of any group at this score or more makes a frame not empty (no auto-validation, not a reference)
     "auto_pending_s": 120.0,        # an episode waiting for its auto-validation check is shown in Validate anyway after this long
-    "ingress_ips": ("172.30.32.2",),   # Home Assistant Supervisor ingress gateway: requests from here with X-Ingress-Path skip the token (journal routes only)
+    "ingress_ips": ("172.30.32.2",),   # Home Assistant Supervisor ingress gateway: requests from here with X-Ingress-Path skip the token (journal routes, dataset list and per-frame routes)
 }
 
 # Per-camera tracker settings (name -> default); see session.Config and API.md.

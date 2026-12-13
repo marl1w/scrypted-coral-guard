@@ -768,20 +768,29 @@ class Journal:
         offset = max(0, int(offset))
         return {"total": len(rows), "offset": offset, "items": rows[offset:offset + limit]}
 
-    def next_unlabelled(self, after=None, camera=None, outcome=None, group=None, t_from=None, t_to=None):
+    def next_unlabelled(self, after=None, camera=None, outcome=None, group=None, t_from=None, t_to=None, before=None, labelled=False):
         """Annotation mode: the OLDEST closed episode without a label (optionally only after episode `after` in start order, filtered by camera/outcome).
-        Returns {item, remaining}: `remaining` counts all matching unlabelled closed episodes (the returned one included)."""
+        `before` (0.4.0): the newest one before that episode instead (Previous). `labelled` (0.4.0): validated episodes are in the walk too, so
+        a verdict can be reached and changed. Returns {item, remaining, position, total}: `remaining` counts all matching unlabelled closed
+        episodes (the returned one included); `position` (1-based, 0 = none) and `total` are the item's place in the walk."""
         with self.lock:
             rows = [dict(st["meta"]) for st in self.eps.values()
-                    if st["meta"]["status"] == "closed" and st["meta"]["label"] is None and not self._waiting_auto(st["meta"])
+                    if st["meta"]["status"] == "closed" and (labelled or (st["meta"]["label"] is None and not self._waiting_auto(st["meta"])))
                     and self._match(st["meta"], camera, outcome, group, t_from, t_to)]
-            ref = self.eps.get(after) if after and ID_RE.match(after) else None
+            rid = before or after
+            ref = self.eps.get(rid) if rid and ID_RE.match(rid) else None
             ref_key = None if ref is None else (ref["meta"]["start_ms"], ref["meta"]["id"])
         rows.sort(key=lambda m: (m["start_ms"], m["id"]))
-        pick = next((m for m in rows if ref_key is None or (m["start_ms"], m["id"]) > ref_key), None)
+        key = lambda m: (m["start_ms"], m["id"])
+        if before and ref_key is not None:
+            pick = next((m for m in reversed(rows) if key(m) < ref_key), None)
+        else:
+            pick = next((m for m in rows if ref_key is None or key(m) > ref_key), None)
         if pick is not None:
             pick["question"] = self.question(pick)
-        return {"item": pick, "remaining": len(rows)}
+        pos = next((i + 1 for i, m in enumerate(rows) if pick is not None and m["id"] == pick["id"]), 0)
+        left = sum(1 for m in rows if m["label"] is None and not self._waiting_auto(m)) if labelled else len(rows)
+        return {"item": pick, "remaining": left, "position": pos, "total": len(rows)}
 
     def get(self, eid):
         with self.lock:
@@ -838,6 +847,8 @@ class Journal:
             if st is None:
                 return 404, {"error": "unknown episode"}
             m = st["meta"]
+            prev = {"label": m.get("label"), "truth": m.get("truth"), "t_ms": (m["labels"][-1].get("t_ms") if m.get("labels") else None)} \
+                if m.get("label") is not None else None                         # a changed verdict (0.4.0): the old one is in the reply and in `labels`
             if truth is not None:
                 label = self._derive(st, truth)                               # the server derives it: the client only says what is there
                 m["truth"] = truth
@@ -858,7 +869,7 @@ class Journal:
                     self.on_label(dict(m))                                    # known look-alikes (the server only queues it)
                 except Exception:
                     log.exception("on_label failed")
-            return 200, {"id": eid, "label": label, "label_note": note, "truth": truth}
+            return 200, {"id": eid, "label": label, "label_note": note, "truth": truth, **({"previous": prev} if prev else {})}
 
     def summary(self, t_from=None, t_to=None, camera=None, tz_offset_min=0, group=None):
         """Dashboard numbers. Period (episode start, epoch ms) and camera filters. Returns the per camera x group `rows` (counts by outcome and label), the

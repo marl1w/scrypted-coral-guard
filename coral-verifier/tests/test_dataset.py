@@ -431,6 +431,51 @@ def test_relabel_and_delete_one_frame(dbox):
     assert rep["deleted"] == 1 and rep["added"] == 0                         # a deleted frame never comes back
 
 
+def test_ingress_reaches_the_review_routes_only_and_never_sees_the_token(dbox):
+    """0.4.0: the sidebar page (HA ingress, the Supervisor gateway + X-Ingress-Path) lists, views, relabels and deletes frames without the
+    token; the bulk export/upload, the frame path and metrics stay token only; the same header from anywhere else is still 401."""
+    ds = dbox.app.dataset
+    _, rid = ds.add(img(1), {"camera": "cam_a", "ts": BASE, "source": "verifier", "kind": "negative", "label_source": "model"}, [])
+    ing = {"X-Ingress-Path": "/api/hassio_ingress/x"}
+    JS = {**ing, "Content-Type": "application/json"}
+    assert raw(dbox, "GET", "/v1/dataset", None, ing, auth=False)[0] == 401                   # the gateway address is not ours yet
+    dbox.app.ingress_ips = {"127.0.0.1"}
+    seen = []
+    for method, path, body, h in (("GET", "/v1/dataset?labels=1", None, ing), ("GET", f"/v1/dataset/{rid}", None, ing), ("GET", f"/v1/dataset/{rid}.jpg", None, ing),
+                                  ("POST", f"/v1/dataset/{rid}", b'{"labels": [[0, 0.5, 0.5, 0.2, 0.4]], "kind": "person", "split": "test"}', JS)):
+        st, data, _ = raw(dbox, method, path, body, h, auth=False)
+        assert st == 200, (method, path, data)
+        seen.append(data)
+    st, r = dbox.req("GET", f"/v1/dataset/{rid}", headers=ing, auth=False)
+    assert (r["label_source"], r["kind"], r["split"], r["labels"]) == ("human", "person", "test", [[0, 0.5, 0.5, 0.2, 0.4]])
+    for method, path in (("GET", "/v1/dataset/export"), ("POST", "/v1/dataset/upload"), ("GET", "/v1/metrics"), ("POST", "/v1/cameras/cam_a/frame")):
+        assert raw(dbox, method, path, b"x" if method == "POST" else None, ing, auth=False)[0] == 401, (method, path)
+    assert raw(dbox, "GET", "/v1/dataset", None, None, auth=False)[0] == 401                  # no header: no exemption
+    seen.append(raw(dbox, "GET", "/", None, ing, auth=False)[1])
+    assert raw(dbox, "DELETE", f"/v1/dataset/{rid}", None, ing, auth=False)[0] == 200
+    assert ds.get(rid) is None
+    assert not any(TOKEN.encode() in d for d in seen)                                            # the page and the replies never carry it
+
+
+def test_list_filters_order_light_and_labels(dbox):
+    ds = dbox.app.dataset
+    ids = []
+    for k, (kind, light) in enumerate([("person", None), ("empty", "day"), ("empty", "night"), ("negative", None)]):
+        meta = {"camera": "cam_a", "ts": BASE + k * 1000, "source": "verifier", "kind": kind, "label_source": "model"}
+        if light:
+            meta["light"] = light
+        ids.append(ds.add(img(k), meta, [(0, .5, .5, .2, .2)] if kind == "person" else [])[1])
+    st, r = dbox.req("GET", "/v1/dataset")
+    assert [x["id"] for x in r["items"]] == ids and "labels" not in r["items"][0] and r["by_light"] == {"day": 1, "night": 1}
+    st, r = dbox.req("GET", "/v1/dataset?order=newest&labels=1&limit=2")
+    assert r["total"] == 4 and [x["id"] for x in r["items"]] == ids[::-1][:2] and r["items"][1]["labels"] == []
+    assert dbox.req("GET", "/v1/dataset?labels=1")[1]["items"][0]["labels"] == [[0, 0.5, 0.5, 0.2, 0.2]]
+    assert [x["id"] for x in dbox.req("GET", "/v1/dataset?light=night")[1]["items"]] == [ids[2]]
+    assert [x["id"] for x in dbox.req("GET", f"/v1/dataset?from={BASE + 1000}&to={BASE + 2000}")[1]["items"]] == ids[1:3]
+    for bad in ("light=dusk", "order=random", "from=nan", "to=abc"):
+        assert dbox.req("GET", "/v1/dataset?" + bad)[0] == 400, bad
+
+
 def test_confirmed_person_through_the_frame_path_is_captured():
     root = tempfile.mkdtemp(prefix="ds_")
     b = Box({"dataset_enabled": True, "dataset_root": root, "fast_confirm": True}, items=[person_item()])

@@ -134,5 +134,47 @@ const SUMMARY = { cameras: [{ camera: "garden_1", display_name: "Garden" }, { ca
   out.hash = { tab: c2("TAB"), ev: JSON.parse(c2("JSON.stringify(F.ev)")), same: c2("F.ev===F.va&&F.va===F.su"), eventsShown: !B2.ids.evView.hidden,
     summaryText: c2('summaryOf("ev")'), summaryOfSummaryTab: c2('summaryOf("su")'),
     request: B2.state.calls.some(u => u.startsWith("v1/journal?") && u.includes("camera=door_2") && u.includes("label=missed")) };
+  // ---- Validate (0.4.0): Previous/Next with the place in the walk, pending choices kept, a validated entry shows its verdict and Change ----
+  const B3 = boot("#t=va");
+  const epi = (id, label, truth) => ({ ...meta(0), id, label, truth, frames: [] });
+  const walk = { "va-1": epi("va-1", null), "va-2": epi("va-2", "correct", "person") };
+  B3.state.responder = u => {
+    if (u.includes("summary")) return SUMMARY;
+    if (u.startsWith("v1/journal/next")) { const item = u.includes("after=va-1") ? walk["va-2"] : u.includes("before=va-2") ? walk["va-1"] : walk["va-1"];
+      return { item, remaining: 1, position: item.id === "va-1" ? 1 : 2, total: 2 } }
+    const m = /^v1\/journal\/(va-\d)$/.exec(u); if (m) return walk[m[1]];
+    return page(0, 0) };
+  B3.script(); await tick(); await tick();
+  const c3 = code => vm.runInContext(code, B3.ctx), r3 = async code => { await vm.runInContext(code, B3.ctx); await tick(); await tick() };
+  const vrow = () => B3.ids.vBody.children.find(c => c.className === "vbar"), navText = () => vrow().children[1].children[1].textContent;
+  const va = out.validate = {};
+  va.first = { id: c3("V.cur.id"), nav: navText(), buttons: vrow().children[0].children.map(b => b.textContent) };
+  c3('vToggle("vehicle")'); const posts0 = B3.state.calls.filter(u => u.includes("/label")).length;
+  await r3("vSkip()"); va.next = { id: c3("V.cur.id"), nav: navText(), row: vrow().children[0].textContent, hasConfirm: vrow().children[0].children.some(b => /Confirm/.test(b.textContent)) };
+  await r3("vChange()"); va.change = { sel: c3("V.sel.size"), confirmDisabled: !!vrow().children[0].children.find(b => /Confirm/.test(b.textContent)).disabled,
+    emptyOn: vrow().children[0].children.find(b => /Empty/.test(b.textContent)).className.includes(" on") };
+  await r3("vBack()"); va.back = { id: c3("V.cur.id"), sel: JSON.parse(c3("JSON.stringify([...V.sel])")), posts: B3.state.calls.filter(u => u.includes("/label")).length - posts0 };
+  await r3("vBack()"); va.backAgain = { id: c3("V.cur.id"), asked: B3.state.calls.some(u => u.includes("before=va-1")) };
+  c3("V.all=true"); B3.state.calls.length = 0; await r3("vLoad(null,false)"); va.allRequest = B3.state.calls.find(u => u.startsWith("v1/journal/next")) || "";
+
+  // ---- Dataset (0.4.0): newest first with the boxes, stats, detail actions ----
+  const B4 = boot("#t=ds");
+  const row = (i, kind) => ({ id: String(i).padStart(20, "0"), camera: "garden_1", ts: 1e12 + i, kind, source: "verifier", label_source: "model", split: "train", boxes: 1,
+    labels: kind === "person" ? [[0, .5, .5, .2, .4]] : [], dropped: kind === "negative" ? [{ cls: "person", score: 0.6, box: [.1, .1, .2, .3], why: "lookalike" }] : undefined });
+  const DSR = { enabled: true, frames: 2, bytes: 3e6, max_bytes: 1e10, by_kind: { person: 1, negative: 1 }, by_source: { verifier: 2 }, by_split: { train: 2 }, by_label_source: { model: 2 },
+    by_light: {}, by_camera: { garden_1: 2 }, captured: 2, total: 2, offset: 0, items: [row(1, "person"), row(2, "negative")] };
+  B4.state.responder = u => (u.includes("summary") ? SUMMARY : u.startsWith("v1/dataset?") ? DSR : u.startsWith("v1/dataset/") ? { ...row(1, "person"), label_source: "human" } : page(0, 0));
+  B4.script(); await tick(); await tick();
+  const c4 = code => vm.runInContext(code, B4.ctx), r4 = async code => { await vm.runInContext(code, B4.ctx); await tick(); await tick() };
+  const dsg = B4.ids.dsGrid, card0 = dsg.children[0];
+  const ds = out.dataset = {};
+  ds.list = { shown: !B4.ids.dsView.hidden, cards: dsg.children.length, request: B4.state.calls.find(u => u.startsWith("v1/dataset?")) || "",
+    boxLabels: card0.children[0].children[1].children.map(b => b.textContent), dropped: dsg.children[1].children[0].children[1].children.map(b => [b.textContent, b.style.borderStyle]),
+    stats: B4.ids.dsStats.children.map(c => c.textContent), filters: B4.ids.dsBar.children.map(c => c.tagName), more: B4.ids.dsMore.hidden, empty: B4.ids.dsEmpty.hidden };
+  await r4("dsOpen(0)"); ds.detail = { on: B4.ids.dsDetail.classList.contains("on"), text: B4.ids.dsDetail.textContent };
+  B4.state.calls.length = 0; const key = k => { for (const f of B4.doc._l.keydown || []) f({ key: k, target: {}, preventDefault() {} }) };
+  key("p"); await tick(); await tick(); ds.kindPost = B4.state.calls.slice();
+  key("d"); ds.armed = /Delete this frame/.test(B4.ids.dsDetail.textContent); key("Escape"); ds.disarmed = !/Delete this frame/.test(B4.ids.dsDetail.textContent);
+  B4.state.calls.length = 0; key("h"); await tick(); await tick(); await tick(); ds.confirm = { calls: B4.state.calls.slice(), cur: c4("DS.cur") };
   console.log(JSON.stringify(out));
 })().catch(e => { console.error(e); process.exit(1) });

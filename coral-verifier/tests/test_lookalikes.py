@@ -206,6 +206,30 @@ def test_a_false_alarm_label_teaches_it_and_relabelling_withdraws_it():
         b.close()
 
 
+def test_a_changed_verdict_keeps_one_lookalike_then_withdraws_it():
+    """0.4.0 (Validate: Change): answering again never duplicates what the old answer taught, and a new answer withdraws it."""
+    b = Box(items=[["person", 3.0, 16, 16, 16, [2, 2, 2, 2]]])
+    try:
+        JS = {"Content-Type": "application/json"}
+        eid = "look-ep-0002"
+        data = textured_jpeg()
+        b.req("POST", "/v1/cameras/door/episodes", json.dumps({"id": eid, "action": "start", "t_ms": T0, "mode": "gate", "kind": "camera", "groups": ["person"]}).encode(), JS)
+        for i in range(2):
+            assert b.frame("door", T0 + i * 1000, data=data)[0] == 200
+        b.app.journal.drain()
+        b.req("POST", "/v1/cameras/door/episodes", json.dumps({"id": eid, "action": "end", "t_ms": T0 + 3000, "outcome": "confirmed"}).encode(), JS)
+        for _ in range(2):                                                           # the same verdict twice (Change, same answer)
+            assert b.req("POST", f"/v1/journal/{eid}/label", b'{"truth": "empty"}', JS)[1]["label"] == "false_alarm"
+            assert b.app.learn_lookalike(b.app._learn_q.get(timeout=5))
+        assert [x["episode"] for x in b.req("GET", "/v1/cameras/door/lookalikes")[1]["lookalikes"]] == [eid]
+        st, out = b.req("POST", f"/v1/journal/{eid}/label", b'{"truth": "person"}', JS)
+        assert out["label"] == "correct" and out["previous"]["label"] == "false_alarm"
+        b.app.learn_lookalike(b.app._learn_q.get(timeout=5))
+        assert b.req("GET", "/v1/cameras/door/lookalikes")[1]["lookalikes"] == []
+    finally:
+        b.close()
+
+
 def test_marks_on_a_doubtful_copy_reach_the_journal_detection():
     import server as SV
     doubt = {"cls": "person", "score": 0.7, "box": [0.4, 0.3, 0.55, 0.8], "second_look_doubt": True}

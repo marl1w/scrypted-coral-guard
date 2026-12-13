@@ -509,6 +509,12 @@ class Handler(BaseHTTPRequestHandler):
         """Home Assistant ingress: the request comes from the Supervisor gateway and carries X-Ingress-Path. HA has authenticated the user."""
         return bool(self.headers.get("X-Ingress-Path")) and self.client_address[0] in self.server.app.ingress_ips
 
+    @staticmethod
+    def _ingress_route(parts):
+        """Routes the sidebar page (ui.html) uses through ingress: the journal, and the dataset's list and per-frame routes (0.4.0).
+        Never the dataset's bulk export/upload, the frame path, config or metrics: those stay token only."""
+        return parts[1:2] == ["journal"] or (parts[1:2] == ["dataset"] and parts[2:3] not in (["export"], ["upload"]))
+
     def _reject(self, status, body):
         """Early rejection: the body (if any) is NOT read, the connection is closed."""
         self._send(status, body, close=True)
@@ -561,7 +567,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._reject(405, {"error": "method not allowed"})
                 h = app.health()
                 return self._send(200 if h["ok"] else 503, h)           # 503 while stalled/missing: the Supervisor watchdog and clients see an unhealthy service
-            if not (self._authorized() or (parts[1:2] == ["journal"] and self._via_ingress())):      # BEFORE any body is read; ingress only for the journal routes
+            if not (self._authorized() or (self._ingress_route(parts) and self._via_ingress())):      # BEFORE any body is read; ingress only for the review routes
                 return self._reject(401, {"error": "unauthorized"})
             if parts == ["v1", "metrics"]:
                 if method != "GET":
@@ -842,13 +848,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, j.list(one("camera"), one("outcome"), one("label"), num("from"), num("to"), 50 if lim is None else lim, 0 if off is None else off,
                                               None if not lab else lab == "true", st_ or None, grp or None))
             if rest == ["next"] and method == "GET":
-                after = one("after")
+                after, before = one("after"), one("before")
                 if after and not Journal.valid_id(after):
                     raise ValueError("bad after id")
+                if before and not Journal.valid_id(before):
+                    raise ValueError("bad before id")
                 grp = one("group")
                 if grp not in (None, "", *GROUPS):
                     raise ValueError("group must be person, vehicle or animal")
-                return self._send(200, j.next_unlabelled(after or None, one("camera") or None, one("outcome") or None, grp or None, num("from"), num("to")))
+                lab = one("labelled")
+                if lab not in (None, "", "true", "false"):
+                    raise ValueError("labelled must be true or false")
+                return self._send(200, j.next_unlabelled(after or None, one("camera") or None, one("outcome") or None, grp or None, num("from"), num("to"),
+                                                         before or None, lab == "true"))
             if rest == ["summary"] and method == "GET":
                 tz = num("tz")
                 if tz is not None and abs(tz) > 840:
@@ -890,7 +902,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._reject(404 if method == "GET" else 405, {"error": "not found"})
 
     def _dataset(self, app, method, parts, q):
-        """Training-dataset store (0.3.69, dataset.py, API.md "Training dataset"). Token only (never the ingress gateway)."""
+        """Training-dataset store (0.3.69, dataset.py, API.md "Training dataset"). Token, or the ingress gateway for the list and per-frame routes (0.4.0)."""
         ds = app.dataset
         if not ds.enabled:
             if parts == ["v1", "dataset"] and method == "GET":
@@ -909,10 +921,25 @@ class Handler(BaseHTTPRequestHandler):
                         raise DatasetError("since must be epoch ms")
                 rows = ds.select(since, **f)
                 if rest == []:
+                    light, order = one("light"), one("order") or "oldest"
+                    if light not in (None, "day", "night"):
+                        raise DatasetError("light must be day|night")
+                    if order not in ("oldest", "newest"):
+                        raise DatasetError("order must be oldest|newest")
+                    lo, hi = (float(one(k)) if one(k) is not None else None for k in ("from", "to"))
+                    if any(v is not None and not math.isfinite(v) for v in (lo, hi)):
+                        raise DatasetError("from and to must be epoch ms")
+                    rows = [r for r in rows if (not light or r.get("light") == light) and (lo is None or (r.get("ts") or 0) >= lo)
+                            and (hi is None or (r.get("ts") or 0) <= hi)]                  # 0.4.0: light and frame-time range, for the sidebar page
+                    if order == "newest":
+                        rows.reverse()
                     lim, off = int(one("limit") or 100), int(one("offset") or 0)
                     lim = max(0, min(lim, DS_MAX_LIST))
                     off = max(0, off)
-                    return self._send(200, {**ds.stats(), "total": len(rows), "offset": off, "items": rows[off:off + lim]})
+                    items = rows[off:off + lim]
+                    if one("labels") in ("1", "true"):                                   # each item with its label boxes (a page of small files)
+                        items = [dict(r, labels=(ds.get(r["id"]) or {}).get("labels")) for r in items]
+                    return self._send(200, {**ds.stats(), "total": len(rows), "offset": off, "items": items})
                 return self._export(ds, rows)
             if rest == ["upload"] and method == "POST":
                 return self._upload(app, ds)

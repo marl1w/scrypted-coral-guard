@@ -119,3 +119,39 @@ console.log(JSON.stringify([motionText({motion:{occupied_s:300,motion_s:170,stil
     assert out[2] == "occupied 42 s · motion 42 s"
     assert out[3:] == [True, True, False]
     assert 'r.className="mot"' in src and 'kpi("Still releases"' in src
+
+
+# ---------------- Validate navigation and Change (0.4.0, executed) ----------------
+
+def test_validate_prev_next_keep_the_pending_choice_and_never_submit(run):
+    v = run["validate"]
+    assert v["first"]["id"] == "va-1" and v["first"]["nav"] == "1 / 2" and v["first"]["buttons"][-1].startswith("Confirm")
+    assert v["next"]["id"] == "va-2" and v["next"]["nav"] == "2 / 2"
+    assert v["back"] == {"id": "va-1", "sel": ["vehicle"], "posts": 0}               # the unconfirmed Vehicle is still chosen; nothing was sent
+    assert v["backAgain"]["asked"] is True                                          # no history left: the previous entry of the walk
+    assert v["allRequest"] == "v1/journal/next?labelled=true"                       # "Include validated"
+
+
+def test_a_validated_entry_shows_its_verdict_and_change_starts_from_nothing(run):
+    v = run["validate"]
+    assert v["next"]["row"].startswith("Validated: person (correct)") and "Change" in v["next"]["row"] and v["next"]["hasConfirm"] is False
+    assert v["change"] == {"sel": 0, "confirmDisabled": True, "emptyOn": False}
+
+
+# ---------------- Dataset view (0.4.0, executed) ----------------
+
+def test_dataset_grid_newest_first_with_boxes_and_stats(run):
+    d = run["dataset"]["list"]
+    assert d["shown"] is True and d["cards"] == 2 and d["more"] is True and d["empty"] is True
+    assert d["request"] == "v1/dataset?order=newest&labels=1&limit=60&offset=0"
+    assert d["boxLabels"] == ["person"] and d["dropped"] == [["person 0.60 · lookalike", "dashed"]]
+    assert d["stats"][0].startswith("2frames") and any(s.startswith("Kind") for s in d["stats"])
+    assert d["filters"] == ["SELECT"] * 6 + ["INPUT", "INPUT", "BUTTON"]
+
+
+def test_dataset_detail_keys(run):
+    d = run["dataset"]
+    assert d["detail"]["on"] is True and "Confirm labels" in d["detail"]["text"] and "Delete frame (D)" in d["detail"]["text"]
+    assert d["kindPost"] == ["v1/dataset/00000000000000000001"]                       # P: one relabel of this frame
+    assert d["armed"] is True and d["disarmed"] is True                              # D asks first, Escape cancels
+    assert d["confirm"]["calls"][0] == "v1/dataset/00000000000000000001" and d["confirm"]["cur"] == 1   # H confirms, then the next frame

@@ -413,6 +413,63 @@ def test_truth_label_is_stored_and_a_plain_label_clears_it(tmp_path):
     assert j.set_label("tru-00001", None, None)[0] == 200 and j.get("tru-00001")["label"] is None                     # cleared: back to review
 
 
+def test_validate_walk_both_ways_with_validated_entries_and_position(tmp_path):
+    """0.4.0: Previous (`before`), the walk through validated entries too (`labelled`), and the place in it."""
+    clk = Clock(); j = Journal(str(tmp_path), clock=clk)
+    for k in range(1, 5):
+        mk(j, clk, f"wk-00000{k}", "a", k * 1000, "confirmed", ["person"], label="correct" if k == 2 else None)
+    r = j.next_unlabelled()
+    assert (r["item"]["id"], r["position"], r["total"], r["remaining"]) == ("wk-000001", 1, 3, 3)
+    r = j.next_unlabelled("wk-000001")
+    assert (r["item"]["id"], r["position"]) == ("wk-000003", 2)                                       # the validated 2 is not in the plain walk
+    assert j.next_unlabelled(before="wk-000003")["item"]["id"] == "wk-000001"
+    assert j.next_unlabelled(before="wk-000001")["item"] is None                                       # nothing before the first
+    r = j.next_unlabelled("wk-000001", labelled=True)
+    assert (r["item"]["id"], r["item"]["label"], r["position"], r["total"], r["remaining"]) == ("wk-000002", "correct", 2, 4, 3)
+    assert j.next_unlabelled(before="wk-000003", labelled=True)["item"]["id"] == "wk-000002"
+    j.stop()
+
+
+def test_changing_a_verdict_overwrites_it_and_keeps_the_old_one(tmp_path):
+    clk = Clock(); j = Journal(str(tmp_path), clock=clk)
+    mk(j, clk, "cv-000001", "a", 1000, "confirmed", ["person"])
+    assert j.set_label("cv-000001", None, None, "person")[1]["label"] == "correct"
+    clk.t += 5000
+    st, out = j.set_label("cv-000001", None, "it was a shadow", "empty")
+    assert st == 200 and out["label"] == "false_alarm" and out["previous"]["label"] == "correct" and out["previous"]["truth"] == "person"
+    m = Journal(str(tmp_path), clock=clk).get("cv-000001")                                            # stored: a restart reads the new one
+    assert (m["label"], m["truth"], m["label_note"]) == ("false_alarm", "empty", "it was a shadow")
+    assert [(x["label"], x["truth"]) for x in m["labels"]] == [("correct", "person"), ("false_alarm", "empty")]
+    assert m["labels"][0]["t_ms"] < m["labels"][1]["t_ms"]
+    assert j.list(label="false_alarm")["total"] == 1 and j.list(label="correct")["total"] == 0            # one episode, one verdict: never counted twice
+    assert j.summary()["totals"]["reviewed"] == 1
+    j.stop()
+
+
+def test_http_revalidation_through_ingress_and_the_walk_params():
+    b = Box(items=[["person", 3.0, 16, 16, 16, [2, 2, 2, 2]]])
+    try:
+        JS = {"Content-Type": "application/json"}
+        for k in range(2):
+            eid = f"rv-ep-000{k}"
+            b.req("POST", "/v1/cameras/door/episodes", json.dumps({"id": eid, "action": "start", "t_ms": T0 + k * 10_000, "mode": "shadow", "kind": "camera", "groups": ["person"]}).encode(), JS)
+            b.req("POST", "/v1/cameras/door/episodes", json.dumps({"id": eid, "action": "end", "t_ms": T0 + k * 10_000 + 3000, "outcome": "confirmed"}).encode(), JS)
+        ing = {"X-Ingress-Path": "/api/hassio_ingress/abc", **JS}
+        assert b.req("POST", "/v1/journal/rv-ep-0000/label", b'{"truth": "person"}', headers=ing, auth=False)[0] == 401       # not the gateway
+        b.app.ingress_ips = {"127.0.0.1"}
+        assert b.req("POST", "/v1/journal/rv-ep-0000/label", b'{"truth": "person"}', headers=ing, auth=False)[1]["label"] == "correct"
+        st, out = b.req("POST", "/v1/journal/rv-ep-0000/label", b'{"truth": "empty"}', headers=ing, auth=False)
+        assert st == 200 and out["label"] == "false_alarm" and out["previous"]["label"] == "correct"
+        assert b.req("GET", "/v1/journal?label=false_alarm")[1]["total"] == 1 and b.req("GET", "/v1/journal?label=correct")[1]["total"] == 0
+        st, r = b.req("GET", "/v1/journal/next?labelled=true", headers=ing, auth=False)
+        assert st == 200 and (r["item"]["id"], r["position"], r["total"], r["remaining"]) == ("rv-ep-0000", 1, 2, 1)
+        assert b.req("GET", "/v1/journal/next?before=rv-ep-0001&labelled=true")[1]["item"]["id"] == "rv-ep-0000"
+        assert b.req("GET", "/v1/journal/next?before=../x")[0] == 400 and b.req("GET", "/v1/journal/next?labelled=maybe")[0] == 400
+        assert b.req("GET", "/v1/metrics", headers=ing, auth=False)[0] == 401                                                    # auth unchanged elsewhere
+    finally:
+        b.close()
+
+
 def test_next_unlabelled_oldest_first_after_filters_and_remaining(tmp_path):
     clk = Clock(); j = Journal(str(tmp_path), clock=clk)
     mk(j, clk, "nx-000001", "a", 1000, "confirmed", ["person"])

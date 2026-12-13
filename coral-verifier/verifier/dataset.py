@@ -474,6 +474,10 @@ class Dataset:
             for r in rows:
                 agg[r.get(key)] = agg.get(r.get(key), 0) + 1
             out["by_" + key] = agg
+        out["by_light"] = {}                                                       # 0.4.0: empty frames only carry a light tag
+        for r in rows:
+            if r.get("light"):
+                out["by_light"][r["light"]] = out["by_light"].get(r["light"], 0) + 1
         today = day_of(self.clock())
         with self._cap:
             out["today"] = {f"{c}/{b}": n for (c, d, b), n in self.daily.items() if d == today}
