@@ -278,7 +278,8 @@ class App:
                 log.info("look-alike of episode %s removed (nothing learnable)", eid)
             return False
         d = max(cand, key=lambda x: float(x.get("score", 0)))
-        ok = self.registry.lookalike_add(cam, eid, d["group"], d["box"], SH.signature(SH.gray_small(img), d["box"]), look_only)
+        ok = self.registry.lookalike_add(cam, eid, d["group"], d["box"], SH.signature(SH.gray_small(img), d["box"]), look_only,
+                                         meta.get("model") or DF.LOOKALIKE["legacy_model"])
         if ok:
             log.info("look-alike learnt from episode %s (%s%s)", eid, d["group"], ", look only" if look_only else "")
         return ok
@@ -305,6 +306,7 @@ class App:
         n = 0
         for (cam, look_only), ms in per.items():
             keep = DF.LOOKALIKE["max_look_only" if look_only else "max"]
+            ms = [m for m in ms if (m.get("model") or DF.LOOKALIKE["legacy_model"]) == LA.active_model()]   # 0.5.2: only the running model's own
             for m in sorted(ms, key=lambda m: m.get("start_ms") or 0)[-keep:]:
                 if not self.registry.lookalike_known(cam, m.get("id")):
                     n += bool(self.learn_lookalike(m))
@@ -401,6 +403,8 @@ class App:
         self.sampler = M.Sampler(self.coral.child_pid)         # started by main() (tests call sample() themselves)
         self.now_ms = lambda: time.time() * 1000.0            # test seam
         self.journal = Journal(c["journal_root"], clock=lambda: self.now_ms())
+        self.journal.model = self.model_id()                                  # 0.5.2: episodes and look-alikes remember the model that made them
+        LA.set_model(self.journal.model)
         self.spots_dir = c["spots_root"]
         self.looks_dir = c["lookalikes_root"]
         self.scene_dir = c["scene_root"]
@@ -421,6 +425,11 @@ class App:
     def size(self):
         """Input size of the model the Coral runs (a model from model_url brings its own, e.g. 416); before it has loaded: the option."""
         return self.coral.size or self.cfg["model"]
+
+    def model_id(self):
+        """Short id of the running model: sha256[:12] of a model_url file, or "built-in"."""
+        o = self.origin
+        return o["sha256"][:12] if o.get("source") == "url" and o.get("sha256") else "built-in"
 
     def model_source(self):
         o = self.origin

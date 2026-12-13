@@ -31,3 +31,13 @@ def _no_scene_objects(request, monkeypatch):
     import defaults
     if request.module.__name__.split(".")[-1] != "test_scene":
         monkeypatch.setitem(defaults.SCENE, "enabled", False)
+
+
+@pytest.fixture(autouse=True)
+def _no_running_model():
+    """0.5.2: look-alikes act only under the running model (lookalikes.set_model, set by the server). Each test starts with none known, so a
+    server built by an earlier test never decides which entries act in the next one."""
+    import lookalikes
+    lookalikes.set_model(None)
+    yield
+    lookalikes.set_model(None)

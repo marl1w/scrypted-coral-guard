@@ -70,13 +70,13 @@ def test_a_person_who_walks_in_front_of_it_counts():
 
 
 def test_a_different_look_at_the_place_without_an_arrival_never_confirms():
-    """Laundry in the wind: never the same look twice, never seen arriving (scored like laundry: below LOOKALIKE["strong"])."""
+    """Laundry in the wind: never the same look twice, never seen arriving (scored like laundry: below the start threshold, 0.5.2)."""
     s = session()
     for i in range(6):
-        s.update(T0 + i * 1000, [person(score=0.7)], gray=scene(seed=i, person_in_front=True))
+        s.update(T0 + i * 1000, [person(score=0.6)], gray=scene(seed=i, person_in_front=True))
     sn = s.snapshot()
     assert sn["person"]["state"] == "idle" and sn["session"]["lookalikes"] == 6
-    d = person(score=0.7)
+    d = person(score=0.6)
     session().update(T0, [d], gray=scene(seed=3, person_in_front=True))
     assert d["lookalike_place"] is True and "lookalike" not in d
 
@@ -84,18 +84,18 @@ def test_a_different_look_at_the_place_without_an_arrival_never_confirms():
 def test_an_arrival_is_too_old_after_entry_s_and_must_be_the_same_group_and_confident():
     s = session()
     s.update(T0, [person((0.3, 0.3, 0.45, 0.8))], gray=scene(seed=1))
-    d = person(score=0.7)
+    d = person(score=0.6)
     s.update(T0 + 16000, [d], gray=scene(seed=2, person_in_front=True))
     assert d.get("lookalike_place") is True                                          # 16 s later: no longer an arrival
     for arrival in ({"cls": "dog", "score": 0.9, "box": [0.3, 0.3, 0.45, 0.8]}, person((0.3, 0.3, 0.45, 0.8), score=0.5)):
         s = session()
         s.update(T0, [arrival], gray=scene(seed=1))
-        d = person(score=0.7)
+        d = person(score=0.6)
         s.update(T0 + 1000, [d], gray=scene(seed=2, person_in_front=True))
         assert d.get("lookalike_place") is True                                      # a dog or a weak box is not a person arriving
     s = session()
     s.update(T0, [person((0.85, 0.3, 0.99, 0.8))], gray=scene(seed=1))               # confident, but far from the place
-    d = person(score=0.7)
+    d = person(score=0.6)
     s.update(T0 + 1000, [d], gray=scene(seed=2, person_in_front=True))
     assert d.get("lookalike_place") is True
 
@@ -103,7 +103,7 @@ def test_an_arrival_is_too_old_after_entry_s_and_must_be_the_same_group_and_conf
 def test_the_place_rule_needs_no_frame():
     s = session()
     for i in range(4):
-        s.update(T0 + i * 1000, [person(score=0.7)])
+        s.update(T0 + i * 1000, [person(score=0.6)])
     assert s.snapshot()["person"]["state"] == "idle"
 
 
@@ -115,6 +115,9 @@ def test_a_strong_detection_is_never_left_out_for_its_place_alone():
     d = person(score=0.6) | {"second_look": "confirmed"}                             # "confirmed" only means the zoom scored as high: no strength
     session().update(T0, [d], gray=scene(seed=2, person_in_front=True))
     assert d["lookalike_place"] is True
+    d = person(score=0.76) | {"second_look": "confirmed"}                            # 0.5.2: the man by the kitchen table (2026-12-04)
+    session().update(T0, [d], gray=scene(seed=2, person_in_front=True))
+    assert "lookalike_place" not in d and "lookalike" not in d
     d = person(score=0.95)
     session().update(T0, [d], gray=scene(seed=3))                                    # the look still matches: left out
     assert d["lookalike"] >= 0.85
@@ -290,7 +293,8 @@ def test_a_blocked_episode_answered_empty_teaches_its_look_only():
         st, r = b.req("POST", f"/v1/journal/{eid}/label", json.dumps({"truth": "empty"}).encode(), JS)
         assert st == 200 and r["label"] == "correct"
         assert b.app.learn_lookalike(b.app._learn_q.get(timeout=5))
-        assert b.req("GET", "/v1/cameras/door/lookalikes")[1]["lookalikes"] == [{"episode": eid, "group": "person", "box": b.req("GET", "/v1/cameras/door/lookalikes")[1]["lookalikes"][0]["box"], "look_only": True}]
+        assert b.req("GET", "/v1/cameras/door/lookalikes")[1]["lookalikes"] == [{"episode": eid, "group": "person", "box": b.req("GET", "/v1/cameras/door/lookalikes")[1]["lookalikes"][0]["box"], "look_only": True,
+                                                                         "model": "built-in", "active": True}]
         b.app.registry.lookalike_remove("door", eid)
         assert b.app.backfill_lookalikes() == 1                                      # earlier Empty answers are learnt at start too
         assert b.req("POST", f"/v1/journal/{eid}/label", json.dumps({"truth": "person"}).encode(), JS)[0] == 200
@@ -333,7 +337,81 @@ def test_a_look_only_object_is_never_an_arrival():
     la.add("grill", "person", grill, SH.signature(scene(seed=98), grill), look_only=True)
     s = session(la)
     for i in range(4):
-        g, d = person(grill, score=0.7), person(score=0.7)
+        g, d = person(grill, score=0.7), person(score=0.6)
         s.update(T0 + i * 1000, [g, d], gray=scene(seed=98, person_in_front=True))
         assert g.get("lookalike") is not None and d.get("lookalike_place") is True
     assert s.snapshot()["person"]["state"] == "idle"
+
+
+def test_a_place_never_hides_a_box_that_could_confirm_by_itself():
+    """0.5.2: the bar is the group's start threshold when it is below LOOKALIKE["strong"]: someone at the place at 0.65+ confirms."""
+    s = session()
+    for i in range(6):
+        s.update(T0 + i * 1000, [person(score=0.7)], gray=scene(seed=i, person_in_front=True))
+    assert s.snapshot()["person"]["state"] == "confirmed"
+    d = person(score=0.7)
+    session(start_thr=0.75).update(T0, [d], gray=scene(seed=3, person_in_front=True))
+    assert d["lookalike_place"] is True                                              # a camera whose start threshold is higher: still hidden
+
+
+def test_lookalikes_act_only_under_the_model_that_taught_them():
+    """0.5.2: a new model starts with none of the old model's look-alikes; going back brings them back."""
+    LA.set_model("aaaaaaaaaaaa")
+    la = LA.Lookalikes()
+    la.add("ep1", "person", BOX, SH.signature(scene(seed=99), BOX))                 # learnt under the running model
+    la.add("ep2", "person", BOX, SH.signature(scene(seed=99), BOX), model="bbbbbbbbbbbb")
+    assert [e["eid"] for e in la.near("person", BOX)] == ["ep1"]
+    LA.set_model("bbbbbbbbbbbb")
+    assert [e["eid"] for e in la.near("person", BOX)] == ["ep2"]
+    assert [d["active"] for d in la.describe()] == [False, True]
+    back = LA.Lookalikes.restore(json.loads(json.dumps(la.export())))
+    assert [e["model"] for e in back.items] == ["aaaaaaaaaaaa", "bbbbbbbbbbbb"]
+    old = LA.Lookalikes.restore([{**e, "model": None} for e in la.export()])        # stored before 0.5.2: the legacy model's
+    assert all(e["model"] == LA.LOOKALIKE["legacy_model"] for e in old.items)
+    assert old.near("person", BOX) == []
+    LA.set_model(LA.LOOKALIKE["legacy_model"])
+    assert len(old.near("person", BOX)) == 2
+    d = person(score=0.95)
+    LA.set_model("cccccccccccc")
+    session(old).update(T0, [d], gray=scene(seed=3))                                 # same look, other model: it counts
+    assert "lookalike" not in d
+
+
+def test_the_cap_is_per_model():
+    """0.5.2: a new model's entries never push out an older model's (kept for going back)."""
+    la = LA.Lookalikes()
+    sig = SH.signature(scene(seed=99), BOX)
+    for i in range(LA.LOOKALIKE["max"]):
+        la.add(f"old{i}", "person", BOX, sig, model="aaaaaaaaaaaa")
+    for i in range(3):
+        la.add(f"new{i}", "person", BOX, sig, model="bbbbbbbbbbbb")
+    assert sum(e["model"] == "aaaaaaaaaaaa" for e in la.items) == LA.LOOKALIKE["max"] and len(la.items) == LA.LOOKALIKE["max"] + 3
+
+
+def test_episodes_keep_their_model_and_backfill_learns_only_the_running_ones():
+    """0.5.2: the journal stamps the running model on each new episode; the start-up backfill learns only that model's answers."""
+    b = Box(items=[["person", 3.0, 16, 16, 16, [2, 2, 2, 2]]])
+    try:
+        JS = {"Content-Type": "application/json"}
+        assert LA.active_model() == "built-in" == b.app.model_id()
+        data = textured_jpeg()
+        for eid, t, cam in (("look-ep-new1", T0, "door"), ("look-ep-old1", T0, "gate")):
+            b.req("POST", f"/v1/cameras/{cam}/episodes", json.dumps({"id": eid, "action": "start", "t_ms": t, "mode": "gate", "kind": "camera", "groups": ["person"]}).encode(), JS)
+            for i in range(2):
+                assert b.frame(cam, t + i * 1000, data=data)[0] == 200
+            b.app.journal.drain()
+            b.req("POST", f"/v1/cameras/{cam}/episodes", json.dumps({"id": eid, "action": "end", "t_ms": t + 3000, "outcome": "confirmed"}).encode(), JS)
+        assert b.req("GET", "/v1/journal/look-ep-new1")[1]["model"] == "built-in"
+        b.app.journal.eps["look-ep-old1"]["meta"].pop("model")                       # an episode recorded before 0.5.2
+        for eid in ("look-ep-new1", "look-ep-old1"):
+            assert b.req("POST", f"/v1/journal/{eid}/label", json.dumps({"label": "false_alarm"}).encode(), JS)[0] == 200
+        b.app.registry.lookalikes_forget("door")
+        b.app.registry.lookalikes_forget("gate")
+        while not b.app._learn_q.empty():
+            b.app._learn_q.get_nowait()
+        assert b.app.backfill_lookalikes() == 1
+        assert [(d["episode"], d["model"], d["active"]) for d in b.app.registry.lookalikes_describe("door")] == [("look-ep-new1", "built-in", True)]
+        assert b.app.registry.lookalikes_describe("gate") == []                      # the pre-0.5.2 answer is the legacy model's
+    finally:
+        b.close()
+

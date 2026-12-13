@@ -855,7 +855,7 @@ class Session:
                     d["lookalike"] = round(m, 3)
                     self.lookalike_hits += 1
                     continue
-                places = la.places(places, d)
+                places = la.places(places, d, start[g])
                 if places and not la.arrived(t, g, places):
                     d["lookalike_place"] = True
                     self.lookalike_hits += 1
@@ -1198,9 +1198,9 @@ class Registry:
             if s is not None:
                 s.vehicle.spots = sp
 
-    def lookalike_add(self, camera, eid, group, box, sig, look_only=False):
+    def lookalike_add(self, camera, eid, group, box, sig, look_only=False, model=None):
         with self.lock:
-            return self._looks.setdefault(camera, LA.Lookalikes()).add(eid, group, box, sig, look_only)
+            return self._looks.setdefault(camera, LA.Lookalikes()).add(eid, group, box, sig, look_only, model)
 
     def lookalike_remove(self, camera, eid):
         with self.lock:

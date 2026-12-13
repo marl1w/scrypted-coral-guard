@@ -172,9 +172,10 @@ LOOKALIKE = {
     "entry_s": 15.0,          # known places (0.3.36): a detection at one counts only if someone was seen arriving this recently
     "near": 1.0,              # "next to a place": within this many box sizes of it on every side
     "max_look_only": 64,      # 0.3.44: look-only entries (learnt from Empty answers), capped apart from the false-alarm ones
-    "strong": 0.8,            # 0.3.44: a detection this confident is never left out for its place alone
+    "strong": 0.8,            # 0.3.44: a detection this confident is never left out for its place alone (0.5.2: or at the group's start threshold)
     "max_area": 0.25,         # 0.3.44: a box covering more of the frame is never learnt
     "veto_min": 0.4,          # 0.3.44: a blocked episode answered Empty teaches (look only) its strongest person/animal box at this score or more
+    "legacy_model": "7e8bf5e53dd5",   # 0.5.2: model of entries/episodes from before look-alikes were kept per model (sha256[:12] of the model live then)
 }
 # Known parking spots (0.3.31): spot matching and learning constants (spots.py).
 SPOTS = {

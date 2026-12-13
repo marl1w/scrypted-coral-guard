@@ -168,6 +168,7 @@ class Journal:
         self._q = queue.Queue(maxsize=self.lim["queue_max"])
         self._worker = None
         self.on_label = None                                                  # callable(meta) after a user label (server: known look-alikes)
+        self.model = None                                                     # 0.5.2: id of the running model, kept in each new episode's `model`
         self.auto = None
         try:
             os.makedirs(root, exist_ok=True)
@@ -584,7 +585,8 @@ class Journal:
             log.error("journal mkdir failed: %s", e)
             return None
         meta = {"id": eid, "camera": camera, "start_ms": t_ms, "end_ms": None, "mode": mode, "kind": kind, "outcome": None, "groups": groups, "note": note,
-                "timeline": [], "label": None, "label_note": None, "labels": [], "frames": [], "status": "ongoing", "last_activity_ms": now}
+                "timeline": [], "label": None, "label_note": None, "labels": [], "frames": [], "status": "ongoing", "last_activity_ms": now,
+                **({"model": self.model} if self.model else {})}
         st = self.eps[eid] = self._state(meta, d, 0)
         for wall, ft, jpeg, dets in list(self.ring.get(camera, ())):      # adopt the frames that just arrived (the trigger frame)
             if now - wall <= self.lim["adopt_s"] * 1000.0:
