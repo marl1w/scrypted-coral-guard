@@ -10,7 +10,7 @@ The tracker values can additionally be overridden per camera through POST /v1/ca
 import os
 
 # Public add-on options: the only keys read from /data/options.json (anything else there is ignored).
-PUBLIC_OPTIONS = ("token", "port", "log_level", "model_url", "model_sha256", "model_token")
+PUBLIC_OPTIONS = ("token", "port", "log_level", "model_url", "model_sha256", "model_token", "dataset_enabled", "dataset_root", "dataset_max_gb")
 
 # Service settings (name -> default). Ranges are enforced by server.parse_options.
 SERVICE = {
@@ -31,6 +31,40 @@ SERVICE = {
     "max_connections": 64,
     "request_timeout_s": 5.0,
     "self_restart_after": 5,        # consecutive failed Coral recoveries before exit code 3 (watchdog restart); 0 = never
+    # 0.3.69 training-dataset store (dataset.py): add-on options, off by default so nothing is written unless the owner turns it on.
+    "dataset_enabled": False,
+    "dataset_root": "/share/coral-dataset",     # /share: outside the add-on's own storage, part of full Home Assistant backups
+    "dataset_max_gb": 10.0,                     # size cap; above it the oldest empty frames go first, human-labelled frames never
+}
+
+# Training-dataset store (0.3.69, dataset.py): capture limits per camera and UTC day, label floors, upload limits. Internal constants.
+# A busy camera adds at most person_per_day + negative_per_day + 4 empty frames a day (~20 MB at 300 KB a frame).
+DATASET = {
+    "person_per_day": 40,           # confirmed-person frames: the best of each visit plus up to person_extra more
+    "person_extra": 2,
+    "person_extra_gap_s": 3.0,      # extras (and the best) at least this far apart in frame time: two looks, not two copies
+    "person_min_score": 0.5,        # a person frame is kept only when its strongest kept person box scores this much
+    "visit_idle_s": 30.0,           # a visit whose camera stopped sending frames ends after this
+    "negative_per_day": 20,         # frames whose person/animal box was left out as a scene object, a look-alike or frozen
+    "negative_gap_s": 600.0,        # per camera and reason: one negative per this much frame time (the same bin all night is one sample)
+    "negative_min_score": 0.4,      # the left-out box must have scored this much to teach anything
+    "empty_per_day": {"day": 2, "night": 2},     # frames with no box at all, split by colour (infrared = night)
+    "empty_gap_s": 3600.0,          # one empty candidate per camera per this much frame time (one 1/8-size decode on the worker)
+    "empty_max_score": 0.25,        # no box of any group at this score or more (as the journal's auto_det_min)
+    "night_chroma": 6.0,            # mean colour difference below this = an infrared (night) frame
+    "label_min": {"person": 0.4, "vehicle": 0.4, "animal": 0.5, "other": 0.5},    # boxes written as labels of a captured frame
+    "val_share": 0.1,               # split from the sha256: this share is val, the rest train (uploads may set it)
+    "queue_max": 32,                # bounded work queue: captures are dropped (counted) when it is full
+    "max_boxes": 300,               # per label file
+    "item_max_bytes": 8 * 1024 * 1024,           # per uploaded image
+    "upload_max_bytes": 2 * 1024 ** 3,           # per upload request (streamed to a temp file, never held in memory)
+    "upload_min_rate": 1024 * 1024,              # bytes/s the upload must keep up on average (plus request_timeout_s)
+    "upload_max_members": 400000,
+    "manifest_max_bytes": 256 * 1024 * 1024,
+    "max_list": 500,
+    "evict_headroom": 0.02,         # eviction frees this share of the cap beyond what is needed (fewer, larger rounds)
+    "compact_dead": 5000,           # manifest rewritten at start when it has this many dead lines and more dead than live ones
+    "export_max_s": 6 * 3600.0,     # an export connection may stream for this long
 }
 
 # Event journal (episodes with their frames, reviewed through the ingress page). `journal_root` is overridable for tests/dev only (VERIFIER_JOURNAL_ROOT).

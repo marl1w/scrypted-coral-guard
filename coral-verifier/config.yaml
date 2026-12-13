@@ -1,5 +1,5 @@
 name: "Coral Verifier"
-version: "0.3.68"
+version: "0.3.69"
 slug: coral_verifier
 url: "https://github.com/marl1w/scrypted-coral-guard"
 description: "Person/vehicle verifier on a Coral Edge TPU (USB): HTTP API for post-trigger confirmation, see API.md. Owns the Coral exclusively."
@@ -15,11 +15,17 @@ ingress: true
 ingress_port: 8750
 panel_icon: mdi:shield-search
 panel_title: Coral Guard
+map:
+  - type: share
+    read_only: false
 options:
   token: ""
   port: 8750
   log_level: info
   coral_max_clock: false
+  dataset_enabled: false
+  dataset_root: "/share/coral-dataset"
+  dataset_max_gb: 10
 schema:
   token: "password"
   port: "port"
@@ -28,10 +34,15 @@ schema:
   model_sha256: "str?"
   model_token: "password?"
   coral_max_clock: "bool?"
-# Deliberately NOT set: privileged, full_access, apparmor: false, kernel_modules, gpio, udev, uart, devices (no iGPU, no /dev/dri), map.
+  dataset_enabled: "bool?"
+  dataset_root: "str?"
+  dataset_max_gb: "float(0.1,100000)?"
+# Deliberately NOT set: privileged, full_access, apparmor: false, kernel_modules, gpio, udev, uart, devices (no iGPU, no /dev/dri).
 # usb: true -> Supervisor adds a cgroup rule for /dev/bus/usb (libusb access to the Coral, 1a6e:089a before firmware load, 18d1:9302 after).
 # host_network -> the API is reachable on the host's port (default 8750) by Scrypted and Home Assistant.
-# Only token, port, log_level, coral_max_clock and the optional model_url / model_sha256 / model_token are options. Every tuning value is an internal default (verifier/defaults.py), validated as shipped.
+# map: share read-write (0.3.69) only for the training-dataset store (dataset_root, default /share/coral-dataset); nothing is written there
+#   unless dataset_enabled is true.
+# Only token, port, log_level, coral_max_clock, the optional model_url / model_sha256 / model_token and the dataset_* options are options. Every tuning value is an internal default (verifier/defaults.py), validated as shipped.
 # watchdog: Supervisor polls /v1/health (host_network: the container port 8750 is used as is). It only acts when the add-on's own "Watchdog" toggle is ON
 #   (Supervisor option watchdog: true, default OFF): then an unresponsive or exited container is restarted. The URL is fixed: if you change `port`, update it.
 # model_url / model_sha256 / model_token: optional, empty = the built-in model. An https URL of a compiled 512 Edge TPU model of the same family
@@ -41,3 +52,7 @@ schema:
 # coral_max_clock (0.3.68): false (default) = the standard-clock Edge TPU runtime; true = the -max runtime (full clock): shorter invokes, more
 #   heat on the USB stick (keep it cooled). Read once at start: change it, then restart the add-on. /v1/health model.clock says which runs.
 # token: REQUIRED (schema "password", no default). The service refuses to start (exit 2, reason in the log) when it is empty.
+# dataset_enabled / dataset_root / dataset_max_gb (0.3.69): a training-dataset store (YOLO images + labels + manifest.jsonl) that captures a few
+#   frames per camera and day by itself and takes uploads through the API (API.md "Training dataset"). Off by default: no file is written.
+#   It lives in /share, so FULL Home Assistant backups include it (up to dataset_max_gb, default 10 GB); leave the Share folder out of a
+#   backup to exclude it. Read once at start: change them, then restart the add-on.

@@ -6,7 +6,7 @@ The HTTP contract is [API.md](API.md), the source of truth for endpoints, JSON s
 
 ## Layout
 
-`verifier/session.py` pure session logic (no I/O, unit tested, differential-tested against a reference tracker simulation), `verifier/coral.py` the Coral manager (bounded latest-wins queue, one worker thread, child-process supervision), `verifier/child.py` the child process that owns the Edge TPU interpreter, `verifier/detect.py` JPEG guard and decode, letterbox, tiling and merge, `verifier/yolo_edgetpu.py` the Edge TPU YOLOv9 decode, `verifier/server.py` the hardened stdlib HTTP server, `verifier/fake_tpu.py` test-only fake (NOT in the runtime image). Tests are in `tests/`. The `.tflite` models are not in the repo: the Dockerfile fetches them from the `dbro/frigate-detector-edgetpu-yolo9` releases and verifies pinned sha256; the base image is pinned by digest.
+`verifier/session.py` pure session logic (no I/O, unit tested, differential-tested against a reference tracker simulation), `verifier/coral.py` the Coral manager (bounded latest-wins queue, one worker thread, child-process supervision), `verifier/child.py` the child process that owns the Edge TPU interpreter, `verifier/detect.py` JPEG guard and decode, letterbox, tiling and merge, `verifier/yolo_edgetpu.py` the Edge TPU YOLOv9 decode, `verifier/server.py` the hardened stdlib HTTP server, `verifier/dataset.py` the optional training-dataset store, `verifier/fake_tpu.py` test-only fake (NOT in the runtime image). Tests are in `tests/`. The `.tflite` models are not in the repo: the Dockerfile fetches them from the `dbro/frigate-detector-edgetpu-yolo9` releases and verifies pinned sha256; the base image is pinned by digest.
 
 ## Options
 
@@ -22,6 +22,12 @@ The required three: `token` (REQUIRED, a password: with an empty one the service
 - `model_token`: only for a private repository, a GitHub fine-grained token limited to that repository with `Contents: read`. It is sent as a bearer token and never logged.
 
 The file is downloaded once into the add-on's storage (`/data/models`) and reused on later starts without the network. Any problem (download, hash, not a TFLite file) means the built-in model runs, with the reason in the log and in `/v1/health` (`model.source`, `model.fallback`). If the Coral cannot run the model (the service gives up recovering it and exits), the model is marked as failed and the restart runs the built-in model; set another model, or delete `/data/models/<sha256>.tflite.failed`, to retry. A model that was never run on an Edge TPU can hang the USB stick until it is unplugged: try it by hand first.
+
+### Training dataset (optional, off by default)
+
+`dataset_enabled` (default false), `dataset_root` (default `/share/coral-dataset`) and `dataset_max_gb` (default 10) turn on a store of labelled frames for fine-tuning your own model, kept on Home Assistant rather than on a laptop: YOLO `images/` + `labels/` (the 17 classes of the model), `data.yaml` and an append-only `manifest.jsonl`. When on, the verifier fills it by itself, cheaply (no extra Coral pass, nothing written on the frame path, a few dozen frames per camera and day at most): the best frames of each confirmed person, frames where it left a box out as a scene object, look-alike or frozen object (negatives), and a few empty day and night frames. Frames you relabel through the API become `human` and are never evicted; above the cap the oldest empty frames go first. The API (`GET /v1/dataset`, a streamed tar export filtered by date, kind, split or camera, an idempotent tar upload, relabel and delete of one frame) is in API.md, "Training dataset". Off, nothing is written and `/share` is not touched.
+
+Backups: `/share` is part of full Home Assistant backups, so the store is in them by default, up to `dataset_max_gb`. To keep it out, leave the Share folder out of the backup (a partial backup, or the automatic backup's data settings). Changing these options needs a restart of the add-on; the first update to 0.3.69 also adds the `share` folder mapping, which the Supervisor applies on the rebuild.
 
 ## Health
 
@@ -53,7 +59,7 @@ The add-on is `boot: manual`; switch it to auto once it has proven itself. Super
 
 ## Safety
 
-Clients must fail open: any non-200 or a request taking more than 2 s means "service unavailable" and the client behaves as if the verifier did not exist (a stale 503 is a skip). The add-on has `usb: true` and host networking only (no privileged mode, no iGPU, no extra mounts). There is no TLS: keep the port on the LAN. Sessions are in memory and expire by themselves; a restart loses them, which clients tolerate.
+Clients must fail open: any non-200 or a request taking more than 2 s means "service unavailable" and the client behaves as if the verifier did not exist (a stale 503 is a skip). The add-on has `usb: true` and host networking only (no privileged mode, no iGPU; the only mount is `/share`, read-write, used only by the optional training dataset). There is no TLS: keep the port on the LAN. Sessions are in memory and expire by themselves; a restart loses them, which clients tolerate.
 
 ## Tests
 

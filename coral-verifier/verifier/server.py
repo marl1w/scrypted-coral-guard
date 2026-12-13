@@ -1,7 +1,7 @@
 """Coral verifier HTTP service (API.md v1). stdlib ThreadingHTTPServer: one thread per connection (capped), all inference through ONE Coral worker
 process (see coral.py). Hardened for a LAN service: authenticate before reading any body, JPEG-only bounded bodies, per-request deadlines against
 slow clients, a connection cap, decode concurrency cap, bounded number of cameras."""
-import collections, hmac, json, logging, math, os, queue, re, signal, socket, sys, threading, time
+import collections, hmac, json, logging, math, os, queue, re, signal, socket, sys, tempfile, threading, time
 import cv2
 import numpy as np
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +16,7 @@ import lookalikes as LA
 import secondlook as SL
 import model_source as MS
 from journal import Journal, GROUPS, tag_vehicle_tracks
+from dataset import Dataset, DatasetError, ID_RE as DATASET_ID_RE
 from coral import CoralManager, Job
 
 def _read_version():
@@ -40,6 +41,7 @@ FALLBACK_VERSION = "0.3.60"
 VERSION = _read_version()
 DEFAULT_PORT = DF.SERVICE["port"]
 MAX_JSON_BYTES = 64 * 1024
+DS_MAX_LIST = DF.DATASET["max_list"]
 RATE_PER_S = 16     # sustained frames/s per camera: a burst at the stream's own rate (up to 12 fps, 0.3.54) for the whole wait plus pacing
 RATE_BURST = 32     # pre-roll (up to 6 frames) plus the start of a 12 fps burst, with margin
 REPLY_MIN_SCORE = 0.2          # detections below this are omitted from replies unless verbose=1
@@ -113,6 +115,13 @@ def parse_options(opts):
     st["spots_root"] = str(merged.get("spots_root", D_["spots_root"]))
     st["lookalikes_root"] = str(merged.get("lookalikes_root", D_["lookalikes_root"]))
     st["scene_root"] = str(merged.get("scene_root", D_["scene_root"]))
+    en = merged.get("dataset_enabled", D_["dataset_enabled"])
+    st["dataset_enabled"] = en.strip().lower() in ("1", "true", "yes", "on") if isinstance(en, str) else bool(en)
+    root = merged.get("dataset_root") or D_["dataset_root"]
+    if not isinstance(root, str) or not os.path.isabs(root) or os.path.normpath(root) != root.rstrip("/") or root == "/":
+        raise OptionsError(f"option dataset_root={root!r} must be an absolute path such as /share/coral-dataset")
+    st["dataset_root"] = os.path.normpath(root)
+    st["dataset_max_gb"] = num("dataset_max_gb", 0.1, 100000.0)
     try:
         st["defaults"] = S.Config().updated({k: merged[k] for k in TRACKER_KEYS if k in merged})
     except ValueError as e:
@@ -340,6 +349,7 @@ class App:
         self.spots_dir = c["spots_root"]
         self.looks_dir = c["lookalikes_root"]
         self.scene_dir = c["scene_root"]
+        self.dataset = Dataset(c["dataset_root"], int(c["dataset_max_gb"] * 1024 ** 3), c["dataset_enabled"], clock=lambda: self.now_ms())
         self._stores_stop = threading.Event()
         self._learn_q = queue.Queue(maxsize=256)
         self.load_spots()
@@ -393,6 +403,7 @@ class App:
                          "rejected_429_60s": int(roll.sum("r429")), "shed_passes_60s": int(roll.sum("shed")), "reduced_frames_60s": int(roll.sum("reduced")), "promoted_frames_60s": int(roll.sum("promoted")), "cameras_active": self.registry.count(now), "frames_60s": int(roll.sum("frames"))},
                 "second_look": self._sl_metrics(roll),
                 "journal": self.journal.stats(),
+                "dataset": {k: v for k, v in self.dataset.stats().items() if not k.startswith("by_") and k != "today"},
                 "host": {"cpu_pct": sv["host_cpu"], "load1": load1, "mem_used_pct": mem},
                 "process": {"cpu_pct": sv["proc_cpu"], "rss_mb": M.rss_mb()},
                 "gpu": {"available": sv["gpu_ok"], "busy_pct": sv["gpu_busy"]},
@@ -540,8 +551,12 @@ class Handler(BaseHTTPRequestHandler):
                 if method != "GET":
                     return self._reject(405, {"error": "method not allowed"})
                 return self._send(200, app.metrics())
+            if method == "DELETE" and parts[1:2] != ["dataset"]:
+                return self._reject(405, {"error": "method not allowed"})
             if parts[1:2] == ["journal"]:
                 return self._journal(app, method, parts, q)
+            if parts[1:2] == ["dataset"]:
+                return self._dataset(app, method, parts, q)
             if parts == ["v1", "cameras"]:
                 if method != "GET":
                     return self._reject(405, {"error": "method not allowed"})
@@ -764,6 +779,7 @@ class Handler(BaseHTTPRequestHandler):
                 app.journal.record_frame_async(cam, sn["t"], body, tag_vehicle_tracks(dets, sn["vehicle"].get("tracks")))
             except Exception:
                 log.exception("journal record failed")
+            app.dataset.offer(cam, sn["t"], body, dets, sn["person"])                                  # training-dataset capture (off by default; memory only here)
             shown = dets if verbose else [d for d in live if d["score"] >= REPLY_MIN_SCORE and not d.get("in_vehicle")]
             return {"camera": cam, "t": sn["t"], "coral_ms": round(st["infer_ms"], 1), "queue_ms": round(st["queue_ms"], 1),
                     "decode_ms": round(st["decode_ms"], 2), "preprocess_ms": round(st["preprocess_ms"], 2), "infer_ms": round(st["infer_ms"], 2),
@@ -857,16 +873,126 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"error": str(e)[:200]})
         return self._reject(404 if method == "GET" else 405, {"error": "not found"})
 
+    def _dataset(self, app, method, parts, q):
+        """Training-dataset store (0.3.69, dataset.py, API.md "Training dataset"). Token only (never the ingress gateway)."""
+        ds = app.dataset
+        if not ds.enabled:
+            if parts == ["v1", "dataset"] and method == "GET":
+                return self._send(200, {**ds.stats(), "total": 0, "offset": 0, "items": []})      # stats say why (disabled / storage unavailable)
+            return self._reject(503, {"error": "dataset " + (ds.reason or "unavailable"), "enabled": False})
+        one = lambda k: (q.get(k) or [None])[0] or None
+        rest = parts[2:]
+        try:
+            if rest in ([], ["export"]) and method == "GET":
+                f = {k: one(k) for k in ("kind", "split", "camera", "label_source", "source")}
+                Dataset.check_filters(f)
+                since = one("since")
+                if since is not None:
+                    since = float(since)
+                    if not math.isfinite(since):
+                        raise DatasetError("since must be epoch ms")
+                rows = ds.select(since, **f)
+                if rest == []:
+                    lim, off = int(one("limit") or 100), int(one("offset") or 0)
+                    lim = max(0, min(lim, DS_MAX_LIST))
+                    off = max(0, off)
+                    return self._send(200, {**ds.stats(), "total": len(rows), "offset": off, "items": rows[off:off + lim]})
+                return self._export(ds, rows)
+            if rest == ["upload"] and method == "POST":
+                return self._upload(app, ds)
+            if len(rest) == 1 and rest[0].endswith(".jpg") and method == "GET" and DATASET_ID_RE.match(rest[0][:-4]):
+                data = ds.image(rest[0][:-4])
+                return self._send_raw(200, data, "image/jpeg", "private, max-age=300") if data is not None else self._send(404, {"error": "unknown frame"})
+            if len(rest) == 1 and DATASET_ID_RE.match(rest[0]):
+                rid = rest[0]
+                if method == "GET":
+                    r = ds.get(rid)
+                    return self._send(200, r) if r else self._send(404, {"error": "unknown frame"})
+                if method == "DELETE":
+                    if not isinstance(self._read_body(MAX_JSON_BYTES, False), bytes):
+                        return
+                    return self._send(*ds.delete(rid))
+                if method == "POST":
+                    if not self._is_json():
+                        return self._reject(415, {"error": "Content-Type must be application/json"})
+                    body = self._read_body(MAX_JSON_BYTES, True)
+                    if not isinstance(body, bytes):
+                        return
+                    try:
+                        obj = json.loads(body, parse_constant=_bad_constant)
+                    except (json.JSONDecodeError, RecursionError, ValueError):
+                        return self._send(400, {"error": "invalid JSON object"})
+                    return self._send(*ds.relabel(rid, obj))
+        except (DatasetError, ValueError) as e:
+            return self._send(400, {"error": str(e)[:200]})
+        return self._reject(404 if method == "GET" else 405, {"error": "not found"})
+
+    def _export(self, ds, rows):
+        """Streams the tar (no Content-Length: the connection closes at its end)."""
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-tar")
+        self.send_header("Content-Disposition", 'attachment; filename="coral-dataset.tar"')
+        self.send_header("X-Dataset-Frames", str(len(rows)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.close_connection = True
+        self.end_headers()
+        self.deadline = time.monotonic() + DF.DATASET["export_max_s"]          # a long download is not a slow client
+        ds.export(rows, self.wfile)
+        self.wfile.flush()
+
+    def _upload(self, app, ds):
+        """Streams the body (a tar) into the store's temp folder, then imports it. Bodies up to DATASET upload_max_bytes."""
+        if self.headers.get("Transfer-Encoding") is not None or self.headers.get("Content-Length") is None:
+            return self._reject(411, {"error": "Content-Length required (chunked bodies are not accepted)"})
+        try:
+            n = int(self.headers["Content-Length"])
+        except ValueError:
+            n = -1
+        if n <= 0:
+            return self._reject(400, {"error": "bad Content-Length"})
+        if n > DF.DATASET["upload_max_bytes"]:
+            return self._reject(413, {"error": f"body larger than {DF.DATASET['upload_max_bytes']} bytes"})
+        self.deadline = time.monotonic() + app.cfg["request_timeout_s"] + n / DF.DATASET["upload_min_rate"]
+        fd, path = tempfile.mkstemp(prefix="upload-", suffix=".tar", dir=os.path.join(ds.root, "tmp"))
+        try:
+            with os.fdopen(fd, "wb") as f:
+                left = n
+                while left > 0:
+                    chunk = self.rfile.read(min(left, 1024 * 1024))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    left -= len(chunk)
+            if left:
+                out = (400, {"error": "incomplete body"})
+            else:
+                self.deadline = time.monotonic() + DF.DATASET["export_max_s"]       # the import itself (hashing, writing) is ours, not the client's
+                try:
+                    out = (200, ds.upload(path))
+                except DatasetError as e:
+                    out = (400, {"error": str(e)[:200]})
+        finally:
+            try:
+                os.remove(path)                                                    # before the reply: the temp file never outlives the request
+            except OSError:
+                pass
+        self.deadline = time.monotonic() + IDLE_S
+        return self._send(*out, close=bool(left))
+
     def do_GET(self):
         self._dispatch("GET")
 
     def do_POST(self):
         self._dispatch("POST")
 
+    def do_DELETE(self):
+        self._dispatch("DELETE")                  # the dataset's frame delete only; every other route answers 405
+
     def do_PUT(self):
         self._reject(405, {"error": "method not allowed"})
 
-    do_DELETE = do_PATCH = do_PUT
+    do_PATCH = do_PUT
 
 
 class Server(ThreadingHTTPServer):
@@ -999,6 +1125,7 @@ def main():
     app.sampler.stop()
     app.coral.stop()                                    # kills the Coral child first
     app.journal.stop()
+    app.dataset.stop()
     app.stop_background()
     httpd.server_close()
 
