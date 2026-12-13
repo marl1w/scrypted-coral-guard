@@ -45,7 +45,11 @@ RATE_BURST = 32     # pre-roll (up to 6 frames) plus the start of a 12 fps burst
 REPLY_MIN_SCORE = 0.2          # detections below this are omitted from replies unless verbose=1
 JOB_WAIT_S = 10.0
 IDLE_S = 15.0                  # keep-alive connection idle limit
-FIRST_BYTE_S = 2.0             # a NEW connection must start its request within this (idle sockets are cut)
+KEEP_ALIVE_HINT_S = int(IDLE_S) - 1     # announced in `Keep-Alive: timeout=` so clients drop an idle socket before the cut (0.3.68)
+# a NEW connection must start its request within this (idle sockets are cut). 5 s (was 2 s, 0.3.68): a client stalled between its
+# connect and its first write (a CPU-starved Scrypted box) lost the request with "other side closed" after its own deadline, too late
+# to retry; headers already get request_timeout_s (5 s), so a silent socket holds a slot no longer than a slow one already could.
+FIRST_BYTE_S = 5.0
 RESERVED_HEALTH_SLOTS = 4      # connections beyond max_connections that only GET /v1/health may use
 CAM_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 MODEL_FILES = {320: "yolov9-s-relu6-best_320_int8_edgetpu.tflite", 512: "yolov9-s-relu6-tpumax_512_int8_edgetpu.tflite"}
@@ -451,6 +455,7 @@ class Handler(BaseHTTPRequestHandler):
         if close:
             self.close_connection = True
             self.send_header("Connection", "close")
+        self._keep_alive_hint()
         self._headers_buffer.append(b"\r\n" + data)      # headers and body leave in ONE send
         self.flush_headers()
 
@@ -462,8 +467,13 @@ class Handler(BaseHTTPRequestHandler):
         if cache == "no-store":
             self.send_header("Pragma", "no-cache")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self._keep_alive_hint()
         self._headers_buffer.append(b"\r\n" + data)
         self.flush_headers()
+
+    def _keep_alive_hint(self):
+        if not self.close_connection:
+            self.send_header("Keep-Alive", f"timeout={KEEP_ALIVE_HINT_S}")
 
     def _is_json(self):
         return (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() == "application/json"

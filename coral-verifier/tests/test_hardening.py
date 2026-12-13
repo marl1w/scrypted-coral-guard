@@ -234,12 +234,50 @@ def test_idle_sockets_are_cut_and_health_keeps_a_reserved_slot():
         assert data.startswith(b"HTTP/1.1 503") and b"too many clients" in data   # the reserved pool is health-only
         s.close()
         t = time.time()
-        assert held[0].recv(10) == b"" and time.time() - t < 4                    # a socket that never sent a byte is cut after ~2 s
+        assert held[0].recv(10) == b"" and time.time() - t < SV.FIRST_BYTE_S + 2  # a socket that never sent a byte is cut after FIRST_BYTE_S
         time.sleep(0.3)
         assert b.req("GET", "/v1/cameras")[0] == 200                              # normal slots free again
         [h.close() for h in held]
     finally:
         b.close()
+
+
+def _head(s):
+    data = b""
+    while b"\r\n\r\n" not in data:
+        c = s.recv(65536)
+        if not c:
+            break
+        data += c
+    return data.split(b"\r\n\r\n", 1)[0].decode("latin-1").lower()
+
+
+def test_keep_alive_timeout_is_announced_below_the_idle_cut(box):
+    """0.3.68: clients (undici) keep an idle socket only as long as announced, so they never send on one the server is closing."""
+    assert 0 < SV.KEEP_ALIVE_HINT_S < SV.IDLE_S
+    s = socket.create_connection(("127.0.0.1", box.port), timeout=5)
+    s.sendall(b"GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert f"\r\nkeep-alive: timeout={SV.KEEP_ALIVE_HINT_S}" in _head(s)
+    s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")                          # the static page (_send_raw) too
+    assert f"\r\nkeep-alive: timeout={SV.KEEP_ALIVE_HINT_S}" in _head(s)
+    s.sendall(b"GET /v1/health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")  # a closing reply announces nothing
+    assert "keep-alive:" not in _head(s)
+    s.close()
+    s = socket.create_connection(("127.0.0.1", box.port), timeout=5)
+    s.sendall(b"GET /v1/cameras HTTP/1.1\r\nHost: x\r\n\r\n")                 # 401 closes the connection
+    h = _head(s)
+    assert h.startswith("http/1.1 401") and "connection: close" in h and "keep-alive:" not in h
+    s.close()
+
+
+def test_a_new_connection_whose_first_byte_is_late_by_a_client_stall_is_still_served(box):
+    """0.3.68: a 2.5 s stall between connect and the first write (CPU-starved client) was cut at 2 s ('other side closed')."""
+    assert SV.FIRST_BYTE_S >= 3
+    s = socket.create_connection(("127.0.0.1", box.port), timeout=10)
+    time.sleep(2.5)
+    s.sendall(b"GET /v1/health HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert _head(s).startswith("http/1.1 200")
+    s.close()
 
 
 def test_too_many_clients_reply_has_exact_content_length():

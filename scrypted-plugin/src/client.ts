@@ -156,9 +156,52 @@ const STALL_LAG_MS = 50;
 const STALL_GRACE_MS = 200;
 
 export class VerifierError extends Error {
+    /** the request was sent a second time after a dropped connection (see request()). */
+    retried = false;
     constructor(message: string, public status?: number, public timeout = false) {
         super(message);
     }
+}
+
+/**
+ * Keep-alive: idle sockets are dropped after this, safely below the service's idle cut (IDLE_S 15 s, announced since 0.3.68 as
+ * `Keep-Alive: timeout=14`, which undici would otherwise stretch to 12 s), so a request never goes out on a socket the service is
+ * about to close.
+ */
+export const KEEP_ALIVE_MS = 10_000;
+/** a retry is sent only when at least this share of the request's timeout (and RETRY_MIN_MS) is left: it never extends the deadline. */
+const RETRY_MIN_SHARE = 0.25;
+const RETRY_MIN_MS = 100;
+/** retry counters are logged at most this often, one line. */
+const RETRY_LOG_MS = 10 * 60_000;
+/** failures before any reply byte: the request never reached the service's handler (closed keep-alive socket, refused connect). */
+const DROPPED_CODES = new Set(['UND_ERR_SOCKET', 'ECONNRESET', 'EPIPE', 'ECONNREFUSED', 'ECONNABORTED', 'UND_ERR_CONNECT_TIMEOUT']);
+
+export function isDroppedConnection(e: any): boolean {
+    const c = e?.cause;
+    return DROPPED_CODES.has(c?.code) || DROPPED_CODES.has(c?.cause?.code) || /other side closed/i.test(String(c?.message ?? ''));
+}
+
+type AgentClass = new (o: object) => { close(): Promise<void> };
+/** a one-request pool (no keep-alive): the retry is sure to open a new connection, closed after its reply. */
+const freshAgent = () => {
+    const A = undiciAgent();
+    try { return A ? new A({ pipelining: 0 }) : undefined; }
+    catch { return undefined; }
+};
+let agentClass: AgentClass | null | undefined;
+/** The Agent class of the undici bundled with Node (the one behind global fetch), through its documented global-dispatcher slot;
+ * null when this runtime does not expose it (requests then use the default dispatcher). */
+function undiciAgent(): AgentClass | null {
+    if (agentClass === undefined) {
+        try {
+            void (globalThis as any).Response;             // loads the bundled undici, which installs its global Agent
+            const C = (globalThis as any)[Symbol.for('undici.globalDispatcher.1')]?.constructor;
+            agentClass = typeof C === 'function' && C.name === 'Agent' ? C : null;
+        }
+        catch { agentClass = null; }
+    }
+    return agentClass ?? null;
 }
 
 export interface ClientOptions {
@@ -171,9 +214,49 @@ export interface ClientOptions {
 }
 
 export class VerifierClient {
-    constructor(private opts: () => ClientOptions) { }
+    /** log: where the retry counter line goes (at most one line per RETRY_LOG_MS). */
+    constructor(private opts: () => ClientOptions, private log?: (msg: string) => void) { }
 
     private framePaths = new Map<string, string>();
+    private agent: object | null | undefined;
+    private retries = { sent: 0, recovered: 0, by: new Map<string, number>() };
+    private retryLogTimer: ReturnType<typeof setTimeout> | undefined;
+
+    /** the keep-alive pool of this client (KEEP_ALIVE_MS); undefined = the runtime's default dispatcher. */
+    private pool(): object | undefined {
+        if (this.agent === undefined) {
+            const A = undiciAgent();
+            try { this.agent = A ? new A({ keepAliveTimeout: KEEP_ALIVE_MS, keepAliveMaxTimeout: KEEP_ALIVE_MS }) : null; }
+            catch { this.agent = null; }
+        }
+        return this.agent ?? undefined;
+    }
+
+    private countRetry(path: string, recovered: boolean) {
+        if (recovered) {
+            this.retries.recovered++;
+            return;
+        }
+        const kind = path.split('?')[0].split('/').pop() || 'other';
+        this.retries.sent++;
+        this.retries.by.set(kind, (this.retries.by.get(kind) ?? 0) + 1);
+        if (!this.retryLogTimer && this.log) {
+            this.retryLogTimer = setTimeout(() => this.flushRetryLog(), RETRY_LOG_MS);
+            this.retryLogTimer.unref?.();
+        }
+    }
+
+    /** One line with the retries since the last one (none: nothing logged). */
+    flushRetryLog() {
+        clearTimeout(this.retryLogTimer);
+        this.retryLogTimer = undefined;
+        const r = this.retries;
+        if (!r.sent)
+            return;
+        const by = [...r.by].map(([k, n]) => `${k} ${n}`).join(', ');
+        this.log?.(`verifier connection dropped before a reply ${r.sent}x in the last ${Math.round(RETRY_LOG_MS / 60_000)} min (${by}): retried on a fresh connection, ${r.recovered} recovered`);
+        this.retries = { sent: 0, recovered: 0, by: new Map() };
+    }
 
     /** One request. Returns null only when allowSkip and the service says "skip this frame". */
     private async request<T>(method: string, path: string, body?: Buffer | string, contentType?: string, auth = true, timeoutOverride?: number, allowSkip = false): Promise<T | null> {
@@ -185,6 +268,7 @@ export class VerifierClient {
         // pending I/O is read first; a timer that fires on time (the service really is late) aborts at once.
         const startedAt = performance.now();
         let late: ReturnType<typeof setTimeout> | undefined;
+        let fresh: { close(): Promise<void> } | undefined;
         const timer = setTimeout(() => {
             if (performance.now() - startedAt - timeoutMs > STALL_LAG_MS)
                 late = setTimeout(() => ac.abort(), STALL_GRACE_MS);
@@ -197,15 +281,33 @@ export class VerifierClient {
                 headers['Content-Type'] = contentType;
             if (auth && o.token)
                 headers['X-Verifier-Token'] = o.token;
-            let res: Response;
-            try {
-                // redirect: 'error' so the token is never forwarded to another origin.
-                if (!/^https?:\/\//i.test(o.baseUrl))
-                    throw new VerifierError('the service URL must start with http:// or https://');
-                res = await fetch(o.baseUrl.replace(/\/+$/, '') + path, { method, headers, body: body as any, signal: ac.signal, redirect: 'error' });
-            }
-            catch (e: any) {
-                throw ac.signal.aborted ? new VerifierError(`timeout after ${timeoutMs} ms`, undefined, true) : new VerifierError(`network error: ${e?.cause?.code || e?.message || e}`);
+            let res!: Response;
+            // A connection dropped before any reply byte (a keep-alive socket the service had closed, a new connection cut by its
+            // first-byte rule during a stall of this process) means the request never reached the service's handler: it is sent once
+            // more at once on a fresh connection, inside the same deadline (skipped when too little of it is left).
+            let retried = false;
+            for (; ;) {
+                try {
+                    // redirect: 'error' so the token is never forwarded to another origin.
+                    if (!/^https?:\/\//i.test(o.baseUrl))
+                        throw new VerifierError('the service URL must start with http:// or https://');
+                    const dispatcher = retried ? (fresh = freshAgent()) : this.pool();
+                    res = await fetch(o.baseUrl.replace(/\/+$/, '') + path, { method, headers, body: body as any, signal: ac.signal, redirect: 'error', ...(dispatcher ? { dispatcher } : {}) } as RequestInit);
+                    if (retried)
+                        this.countRetry(path, true);
+                    break;
+                }
+                catch (e: any) {
+                    const left = timeoutMs - (performance.now() - startedAt);
+                    if (!retried && !ac.signal.aborted && isDroppedConnection(e) && left >= Math.max(RETRY_MIN_MS, timeoutMs * RETRY_MIN_SHARE)) {
+                        retried = true;
+                        this.countRetry(path, false);
+                        continue;
+                    }
+                    const err = ac.signal.aborted ? new VerifierError(`timeout after ${timeoutMs} ms`, undefined, true) : new VerifierError(`network error: ${e?.cause?.code || e?.message || e}`);
+                    err.retried = retried;
+                    throw err;
+                }
             }
             if (res.status !== 200) {
                 // Skip (not an outage): 429 (too many frames from this camera) and 503 {reason:"stale"}
@@ -221,7 +323,9 @@ export class VerifierClient {
                 }
                 else
                     res.body?.cancel().catch(() => { });
-                throw new VerifierError(httpText(res.status), res.status);
+                const err = new VerifierError(httpText(res.status), res.status);
+                err.retried = retried;
+                throw err;
             }
             let text: string;
             try {
@@ -241,6 +345,7 @@ export class VerifierClient {
             clearTimeout(timer);
             if (late)
                 clearTimeout(late);
+            fresh?.close().catch(() => { });
         }
     }
 
@@ -298,7 +403,12 @@ export class VerifierClient {
     /** POST /v1/cameras/{camera}/episodes (event journal, service 0.3.0+): fire-and-forget for the caller. */
     async episodeEvent(camera: string, ev: EpisodeEvent): Promise<unknown> {
         assertCameraId(camera);
-        return this.request('POST', `/v1/cameras/${encodeURIComponent(camera)}/episodes`, JSON.stringify(ev), 'application/json');
+        return this.request('POST', `/v1/cameras/${encodeURIComponent(camera)}/episodes`, JSON.stringify(ev), 'application/json').catch(e => {
+            // start is idempotent on the service; an end that is 409 after a retry means the first copy did arrive: it is ended
+            if (ev.action === 'end' && e instanceof VerifierError && e.retried && e.status === 409)
+                return { id: ev.id, status: 'closed' };
+            throw e;
+        });
     }
 
     /** POST /v1/cameras/{camera}/spots (service 0.3.31+): forget the camera's known parking spots. */

@@ -232,7 +232,7 @@ export class GuardProvider extends ScryptedDeviceBase implements MixinProvider, 
 
     constructor(nativeId?: string) {
         super(nativeId);
-        this.client = new VerifierClient(() => this.config);
+        this.client = new VerifierClient(() => this.config, msg => this.console.log(msg));
         this.mqtt = new MqttAddon('coral-guard', this.console, undefined, () => { for (const id of this.mqttCameras.keys()) this.mqttConfig(id); });
         this.mqtt.start();
         this.healthTimer = setInterval(() => this.checkHealth(), HEALTH_INTERVAL_MS);
