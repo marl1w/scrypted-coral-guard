@@ -162,7 +162,9 @@ const SUMMARY = { cameras: [{ camera: "garden_1", display_name: "Garden" }, { ca
   const row = (i, kind) => ({ id: String(i).padStart(20, "0"), camera: "garden_1", ts: 1e12 + i, kind, source: "verifier", label_source: "model", split: "train", boxes: 1,
     labels: kind === "person" ? [[0, .5, .5, .2, .4]] : [], dropped: kind === "negative" ? [{ cls: "person", score: 0.6, box: [.1, .1, .2, .3], why: "lookalike" }] : undefined });
   const DSR = { enabled: true, frames: 2, bytes: 3e6, max_bytes: 1e10, by_kind: { person: 1, negative: 1 }, by_source: { verifier: 2 }, by_split: { train: 2 }, by_label_source: { model: 2 },
-    by_light: {}, by_camera: { garden_1: 2 }, captured: 2, total: 2, offset: 0, items: [row(1, "person"), row(2, "negative")] };
+    by_light: {}, by_camera: { garden_1: 2 }, captured: 2, total: 2, offset: 0, items: [row(1, "person"), row(2, "negative")],
+    by_reason: { visit: 1, answer: 1 }, captured_by: { visit: 1 } };
+  DSR.by_kind.needs_boxes = 1;
   B4.state.responder = u => (u.includes("summary") ? SUMMARY : u.startsWith("v1/dataset?") ? DSR : u.startsWith("v1/dataset/") ? { ...row(1, "person"), label_source: "human" } : page(0, 0));
   B4.script(); await tick(); await tick();
   const c4 = code => vm.runInContext(code, B4.ctx), r4 = async code => { await vm.runInContext(code, B4.ctx); await tick(); await tick() };
@@ -176,5 +178,7 @@ const SUMMARY = { cameras: [{ camera: "garden_1", display_name: "Garden" }, { ca
   key("p"); await tick(); await tick(); ds.kindPost = B4.state.calls.slice();
   key("d"); ds.armed = /Delete this frame/.test(B4.ids.dsDetail.textContent); key("Escape"); ds.disarmed = !/Delete this frame/.test(B4.ids.dsDetail.textContent);
   B4.state.calls.length = 0; key("h"); await tick(); await tick(); await tick(); ds.confirm = { calls: B4.state.calls.slice(), cur: c4("DS.cur") };
+  ds.boxBody = { needs: c4('DS.row={kind:"needs_boxes",labels:[]};JSON.stringify(dsBoxBody([[10,.5,.5,.1,.1]]))'),
+    needsPerson: c4('JSON.stringify(dsBoxBody([[10,.5,.5,.1,.1],[0,.2,.2,.1,.3]]))'), plain: c4('DS.row={kind:"person",labels:[]};JSON.stringify(dsBoxBody([[0,.5,.5,.1,.1]]))') };
   console.log(JSON.stringify(out));
 })().catch(e => { console.error(e); process.exit(1) });

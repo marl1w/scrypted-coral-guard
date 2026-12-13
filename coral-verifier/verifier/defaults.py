@@ -43,17 +43,30 @@ SERVICE = {
 # Training-dataset store (0.3.69, dataset.py): capture limits per camera and UTC day, label floors, upload limits. Internal constants.
 # A busy camera adds at most person_per_day + negative_per_day + 4 empty frames a day (~20 MB at 300 KB a frame).
 DATASET = {
-    "person_per_day": 40,           # confirmed-person frames: the best of each visit plus up to person_extra more
-    "person_extra": 2,
+    "person_per_day": 120,          # confirmed-person frames: the best of each visit plus person_extra..person_extra_max more (0.5.0: was 40)
+    "person_extra": 2,              # extras of a short visit
+    "person_extra_max": 6,          # extras of a long one: one more per person_extra_every_s of visit, up to this
+    "person_extra_every_s": 60.0,
     "person_extra_gap_s": 3.0,      # extras (and the best) at least this far apart in frame time: two looks, not two copies
+    "person_cand_max": 12,          # candidate frames kept in memory per visit; when full every other one goes and the spacing doubles (spread)
     "person_min_score": 0.5,        # a person frame is kept only when its strongest kept person box scores this much
     "visit_idle_s": 30.0,           # a visit whose camera stopped sending frames ends after this
-    "negative_per_day": 20,         # frames whose person/animal box was left out as a scene object, a look-alike or frozen
-    "negative_gap_s": 600.0,        # per camera and reason: one negative per this much frame time (the same bin all night is one sample)
+    "negative_per_day": 60,         # frames whose person/animal box was left out as a scene object, a look-alike or frozen (0.5.0: was 20)
+    "negative_gap_s": 300.0,        # per camera and reason, within one run: the first frame at once, then this, doubling after each capture...
+    "negative_gap_max_s": 3600.0,   # ...up to this (the same bin all night is a dozen samples spread over the night, not 60 copies)
+    "negative_run_idle_s": 1800.0,  # a reason not seen for this long ends its run: the next one is captured at once again
     "negative_min_score": 0.4,      # the left-out box must have scored this much to teach anything
-    "empty_per_day": {"day": 2, "night": 2},     # frames with no box at all, split day / night (dataset.light_of)
-    "empty_gap_s": 3600.0,          # one empty candidate per camera per this much frame time (one 1/8-size decode on the worker)
+    "empty_per_day": {"day": 8, "night": 8},     # frames with no box at all, split day / night (dataset.light_of) (0.5.0: was 2 / 2)
+    "empty_gap_s": 1800.0,          # one empty candidate per camera per this much frame time (one 1/8-size decode on the worker)
+    "empty_spread_s": 5400.0,       # kept empty frames of one camera and light at least this far apart: spread across the day, not the first ones
     "empty_max_score": 0.25,        # no box of any group at this score or more (as the journal's auto_det_min)
+    "static_per_day": 24,           # 0.5.0: candidates of a confirmed animal / moving vehicle whose box has not moved (the bag seen as a cat)
+    "static_per_episode": 3,        # per track
+    "static_min_s": 120.0,          # the box must have stayed put this long (frame time) before the first candidate
+    "static_gap_s": 600.0,          # and the candidates of one track this far apart
+    "answer_max_frames": 8,         # 0.5.0: frames one Validate answer stores (best, first, last, then snapshots)
+    "answer_min_gap_s": 2.0,        # frames of one episode closer than this in frame time are one look: the first in that order is kept
+    "answers_max": 5000,            # answers waiting for the worker (a backfill of the whole journal included); the oldest are dropped beyond
     "night_sun_deg": -6.0,          # night when the sun is below this elevation at the frame's time (civil twilight; needs the location)
     "ir_pixel_diff": 2,             # a pixel of the 1/8 decode is grey when max(|R-G|, |G-B|) is at most this (JPEG rounding of a grey image)
     "ir_share": 0.98,               # night (infrared) when at least this share of the pixels is grey: an IR frame is monochrome by construction

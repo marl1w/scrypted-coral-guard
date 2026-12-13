@@ -146,6 +146,9 @@ def test_dataset_grid_newest_first_with_boxes_and_stats(run):
     assert d["request"] == "v1/dataset?order=newest&labels=1&limit=60&offset=0"
     assert d["boxLabels"] == ["person"] and d["dropped"] == [["person 0.60 · lookalike", "dashed"]]
     assert d["stats"][0].startswith("2frames") and any(s.startswith("Kind") for s in d["stats"])
+    assert "1need boxes" in d["stats"][0]                                             # 0.5.0: frames to draw, reasons and captures by reason
+    assert any(s.startswith("Reason") and "person visit 1" in s and "Validate answer 1" in s for s in d["stats"])
+    assert any(s.startswith("Captured since start") for s in d["stats"])
     assert d["filters"] == ["SELECT"] * 6 + ["INPUT", "INPUT", "BUTTON"]
 
 
@@ -155,3 +158,9 @@ def test_dataset_detail_keys(run):
     assert d["kindPost"] == ["v1/dataset/00000000000000000001"]                       # P: one relabel of this frame
     assert d["armed"] is True and d["disarmed"] is True                              # D asks first, Escape cancels
     assert d["confirm"]["calls"][0] == "v1/dataset/00000000000000000001" and d["confirm"]["cur"] == 1   # H confirms, then the next frame
+
+
+def test_dataset_a_box_on_a_frame_that_needed_boxes_sets_its_kind(run):
+    b = run["dataset"]["boxBody"]
+    assert json.loads(b["needs"])["kind"] == "object" and json.loads(b["needsPerson"])["kind"] == "person"
+    assert "kind" not in json.loads(b["plain"])

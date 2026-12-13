@@ -149,7 +149,7 @@ svg.chart text{fill:var(--mut);font-size:9px}
 .dgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:10px}
 .dcard{padding:6px}.dcard .chips{margin:6px 0 2px}
 .dsl{padding-top:0;gap:6px 8px}
-.chip.k-person{color:var(--person)}.chip.k-negative,.chip.k-scene_object{color:var(--warn)}.chip.human{color:var(--ok)}
+.chip.k-person{color:var(--person)}.chip.k-negative,.chip.k-scene_object{color:var(--warn)}.chip.human{color:var(--ok)}.chip.k-needs_boxes{color:var(--bad)}
 #dsDetail{position:fixed;inset:0;background:var(--bg);overflow:auto;z-index:10;padding:8px 16px 32px;display:none}#dsDetail.on{display:block}
 .dwrap{display:grid;grid-template-columns:minmax(0,2fr) minmax(260px,1fr);gap:16px;align-items:start}
 .dbig{user-select:none;-webkit-user-select:none;cursor:crosshair;touch-action:pan-y}.dbig.draw{touch-action:none;outline:2px dashed var(--primary-color)}
@@ -462,9 +462,10 @@ function refreshTab(t){if(t==="ev")load(true);else if(t==="va"){V.hist=[];V.pre=
 const DAPI="v1/dataset",DPAGE=60;
 const L17=["person","bicycle","car","motorcycle","airplane","bus","train","truck","boat","bird","cat","dog","horse","sheep","cow","elephant","bear"];      // the model's class indexes
 const LCOL=["#ef4444","#0ea5e9","#3b82f6","#6366f1","#8b5cf6","#2563eb","#7c3aed","#1d4ed8","#06b6d4","#84cc16","#22c55e","#10b981","#a3e635","#65a30d","#16a34a","#15803d","#4d7c0f"];
-const KINDS=[["person","p"],["negative","n"],["scene_object",""],["empty","e"]],SPLITS=["train","val","test"];
+const KINDS=[["person","p"],["negative","n"],["scene_object",""],["empty","e"],["object","o"],["needs_boxes",""]],SPLITS=["train","val","test"];
+const REASON_W={visit:"person visit",left_out:"left out by the verifier",empty:"empty sample",static:"static object",answer:"Validate answer"};      // 0.5.0
 const DSF={camera:"",kind:"",source:"",split:"",label_source:"",light:"",from:"",to:""};
-const DS={items:[],ids:new Set(),cards:new Map(),total:0,offset:0,cur:-1,row:null,draw:false,armDel:false,busy:false,seq:0,msg:""};
+const DS={items:[],ids:new Set(),cards:new Map(),total:0,offset:0,cur:-1,row:null,draw:false,armDel:false,busy:false,seq:0,msg:"",cls:0};
 const camName=c=>{const m=CAMS.find(x=>x.camera===c);return m?dn(m):c||"-"};
 const fmtB=b=>{b=Number(b)||0;return b>=1073741824?(b/1073741824).toFixed(2)+" GB":b>=1048576?(b/1048576).toFixed(1)+" MB":Math.round(b/1024)+" KB"};
 const words=s=>String(s).replace(/_/g," ");
@@ -482,10 +483,11 @@ function dsBar(){const b=$("#dsBar");if(b.children.length)return;
 function dsStats(r){const s=$("#dsStats");s.replaceChildren();if(r.enabled===false)return;
   const top=E("div","recap"),add=(v,l,c)=>{const k=E("span","rc"+(c?" "+c:""));k.appendChild(E("b","",String(v)));k.appendChild(E("span","",l));top.appendChild(k)};
   add(r.frames,"frames");add(fmtB(r.bytes)+" / "+fmtB(r.max_bytes),r.over_cap?"over the cap":"size / cap",r.over_cap?"bad":"");
-  add(r.captured||0,"captured");add(r.evicted||0,"evicted");add(r.duplicates||0,"duplicates");add((r.dropped||0)+" / "+(r.skipped_full||0),"queue full / store full",r.dropped||r.skipped_full?"warn":"");if(r.queue)add(r.queue,"queued");
+  if((r.by_kind||{}).needs_boxes)add(r.by_kind.needs_boxes,"need boxes","warn");
+  add(r.captured||0,"captured");add(r.evicted||0,"evicted");if(r.withdrawn)add(r.withdrawn,"withdrawn answers");add(r.duplicates||0,"duplicates");add((r.dropped||0)+" / "+(r.skipped_full||0),"queue full / store full",r.dropped||r.skipped_full?"warn":"");if(r.queue)add(r.queue,"queued");
   s.appendChild(top);
-  const line=(title,obj)=>{const d=E("div","recap dsl");d.appendChild(E("span","mut",title));for(const[k,v]of Object.entries(obj||{}).sort((a,b)=>b[1]-a[1]))d.appendChild(E("span","chip",words(k)+" "+v));if(d.children.length>1)s.appendChild(d)};
-  line("Kind",r.by_kind);line("Source",r.by_source);line("Split",r.by_split);line("Labels",r.by_label_source);line("Light ("+(r.day_night==="sun+infrared"?"sun and infrared":"infrared only")+")",r.by_light)}
+  const line=(title,obj,w)=>{const d=E("div","recap dsl");d.appendChild(E("span","mut",title));for(const[k,v]of Object.entries(obj||{}).sort((a,b)=>b[1]-a[1]))d.appendChild(E("span","chip",((w&&w[k])||words(k))+" "+v));if(d.children.length>1)s.appendChild(d)};
+  line("Reason",r.by_reason,REASON_W);line("Captured since start",r.captured_by,REASON_W);line("Kind",r.by_kind);line("Source",r.by_source);line("Split",r.by_split);line("Labels",r.by_label_source);line("Light ("+(r.day_night==="sun+infrared"?"sun and infrared":"infrared only")+")",r.by_light)}
 async function dsLoad(reset){
   const my=reset?++DS.seq:DS.seq;
   if(reset){DS.items=[];DS.ids=new Set();DS.cards=new Map();DS.offset=0;DS.total=0;$("#dsGrid").replaceChildren()}
@@ -505,6 +507,7 @@ function dsBoxes(it){const o=E("div","ov");                                     
   return o}
 function dsImg(it,cls){const w=E("div",cls),img=E("img");img.loading="lazy";img.decoding="async";img.draggable=false;img.alt=words(it.kind);img.src=`${DAPI}/${eid(it.id)}.jpg`;w.appendChild(img);w.appendChild(dsBoxes(it));return w}
 function dsChips(it){const ch=E("div","chips");ch.appendChild(E("span","chip k-"+it.kind,words(it.kind)));ch.appendChild(E("span","chip"+(it.label_source==="human"?" human":""),it.label_source));
+  if(it.reason==="answer"||it.reason==="static")ch.appendChild(E("span","chip",REASON_W[it.reason]));
   if(it.light)ch.appendChild(E("span","chip",it.light));if(it.split!=="train")ch.appendChild(E("span","chip",it.split));return ch}
 function dsCard(it){const c=E("div","card dcard");c.appendChild(dsImg(it,"th"));c.appendChild(dsChips(it));c.appendChild(E("div","mut",camName(it.camera)+" · "+fmtT(it.ts)));
   c.onclick=()=>dsOpen(DS.items.indexOf(it));return c}
@@ -520,6 +523,8 @@ async function dsPost(body,advance){const r=DS.row;if(!r||DS.busy)return;DS.busy
   try{DS.row=await post(`${DAPI}/${eid(r.id)}`,body);dsSync(DS.row);DS.msg="";DS.busy=false;if(advance)return dsStep(1)}catch(e){DS.msg="error: "+e.message}
   DS.busy=false;dsRender()}
 const dsLabels=()=>(DS.row.labels||[]).map(l=>l.slice(0,5));
+function dsBoxBody(labels){const b={labels};                                    // 0.5.0: a frame that needed boxes becomes person / object with its first box
+  if(DS.row&&DS.row.kind==="needs_boxes"&&labels.length)b.kind=labels.some(l=>l[0]===0)?"person":"object";return b}
 async function dsDelete(){const r=DS.row;if(!r||DS.busy)return;DS.busy=true;DS.armDel=false;
   try{await j(`${DAPI}/${eid(r.id)}`,{method:"DELETE"})}catch(e){DS.busy=false;DS.msg="error: "+e.message;return dsRender()}
   DS.busy=false;const k=DS.items.findIndex(x=>x.id===r.id),c=DS.cards.get(r.id);if(c&&c.parentNode)c.parentNode.removeChild(c);
@@ -527,15 +532,15 @@ async function dsDelete(){const r=DS.row;if(!r||DS.busy)return;DS.busy=true;DS.a
   if(k<DS.items.length)dsOpen(k);else if(DS.offset<DS.total){await dsLoad(false);dsOpen(k)}else if(k>0)dsOpen(k-1);else dsClose()}
 function dsDraw(w){                                                             // drag on the image adds a person box (mouse always; touch after "Add box")
   let s=null,tmp=null;const at=e=>{const b=w.getBoundingClientRect();return[Math.min(1,Math.max(0,(e.clientX-b.left)/b.width)),Math.min(1,Math.max(0,(e.clientY-b.top)/b.height))]};
-  w.addEventListener("pointerdown",e=>{if(e.button||!(e.pointerType==="mouse"||DS.draw))return;e.preventDefault();s=at(e);w.setPointerCapture(e.pointerId);tmp=bxAt(s[0],s[1],s[0],s[1],LCOL[0],"person");tmp.style.borderStyle="dashed";w.appendChild(tmp)});
+  w.addEventListener("pointerdown",e=>{if(e.button||!(e.pointerType==="mouse"||DS.draw))return;e.preventDefault();s=at(e);w.setPointerCapture(e.pointerId);tmp=bxAt(s[0],s[1],s[0],s[1],LCOL[DS.cls],L17[DS.cls]);tmp.style.borderStyle="dashed";w.appendChild(tmp)});
   w.addEventListener("pointermove",e=>{if(!s)return;const p=at(e);tmp.style.left=Math.min(s[0],p[0])*100+"%";tmp.style.top=Math.min(s[1],p[1])*100+"%";tmp.style.width=Math.abs(p[0]-s[0])*100+"%";tmp.style.height=Math.abs(p[1]-s[1])*100+"%"});
   const end=e=>{if(!s)return;const p=at(e),a=s;s=null;tmp.remove();if(e.type==="pointercancel")return;
     const bw=Math.abs(p[0]-a[0]),bh=Math.abs(p[1]-a[1]);if(bw<0.01||bh<0.01)return;                    // a click, not a box
-    DS.draw=false;dsPost({labels:[...dsLabels(),[0,(a[0]+p[0])/2,(a[1]+p[1])/2,bw,bh]]})};
+    DS.draw=false;dsPost(dsBoxBody([...dsLabels(),[DS.cls,(a[0]+p[0])/2,(a[1]+p[1])/2,bw,bh]]))};
   w.addEventListener("pointerup",end);w.addEventListener("pointercancel",end)}
 function dsRender(){const r=DS.row,d=$("#dsDetail");if(!r)return;d.replaceChildren();d.classList.add("on");
   const top=E("div","toolbar");top.appendChild(btn("","Back","close",dsClose));top.appendChild(btn("","Previous","prev",()=>dsStep(-1)));top.appendChild(btn("","Next","next",()=>dsStep(1)));
-  top.appendChild(E("span","mut",(DS.cur+1)+" / "+DS.total+" · keys ← → H confirm, P N E kind, B add box, D delete"));d.appendChild(top);
+  top.appendChild(E("span","mut",(DS.cur+1)+" / "+DS.total+" · keys ← → H confirm, P N E O kind, B add box, D delete"));d.appendChild(top);
   d.appendChild(E("h2","",camName(r.camera)+" - "+fmtT(r.ts)));
   const wrap=E("div","dwrap"),big=dsImg(r,"big dbig"+(DS.draw?" draw":""));dsDraw(big);wrap.appendChild(big);
   const pn=E("div","dpanel");wrap.appendChild(pn);d.appendChild(wrap);
@@ -546,9 +551,11 @@ function dsRender(){const r=DS.row,d=$("#dsDetail");if(!r)return;d.replaceChildr
   pn.appendChild(E("h3","","Kind"));const kd=E("div","lbl");for(const[k,key]of KINDS){const b=btn(k===r.kind?"on":"",words(k)+(key?" ("+key.toUpperCase()+")":""),null,()=>dsPost({kind:k}));kd.appendChild(b)}pn.appendChild(kd);
   pn.appendChild(E("h3","","Boxes"));const bx=E("div","lbl");
   dsLabels().forEach((l,i)=>{const c=E("span","fchip");const dot=E("span","dot");dot.style.background=LCOL[l[0]]||"#fff";c.appendChild(dot);c.appendChild(E("span","",(L17[l[0]]||l[0])+" "+(i+1)));
-    const x=E("button","fx");x.appendChild(icon("close"));x.setAttribute("aria-label","Delete box "+(i+1));x.onclick=()=>dsPost({labels:dsLabels().filter((_,k)=>k!==i)});c.appendChild(x);bx.appendChild(c)});
+    const x=E("button","fx");x.appendChild(icon("close"));x.setAttribute("aria-label","Delete box "+(i+1));x.onclick=()=>dsPost(dsBoxBody(dsLabels().filter((_,k)=>k!==i)));c.appendChild(x);bx.appendChild(c)});
   if(!dsLabels().length)bx.appendChild(E("span","mut","no boxes"));pn.appendChild(bx);
-  const ad=btn(DS.draw?"on":"",DS.draw?"Drag on the image…":"Add person box (B)",null,()=>{DS.draw=!DS.draw;dsRender()});ad.title="With a mouse you can also drag on the image directly";pn.appendChild(E("div","lbl")).appendChild(ad);
+  const ad=btn(DS.draw?"on":"",DS.draw?"Drag on the image…":"Add "+L17[DS.cls]+" box (B)",null,()=>{DS.draw=!DS.draw;dsRender()});ad.title="With a mouse you can also drag on the image directly";
+  const cs=E("select");cs.setAttribute("aria-label","Class of a new box");L17.forEach((n,i)=>{const o=E("option","",n);o.value=String(i);cs.appendChild(o)});cs.value=String(DS.cls);
+  cs.onchange=()=>{DS.cls=Number(cs.value)||0;dsRender()};const al=E("div","lbl");al.appendChild(ad);al.appendChild(cs);pn.appendChild(al);
   pn.appendChild(E("h3","","Split"));const sp=E("div","lbl");for(const s of SPLITS)sp.appendChild(btn(s===r.split?"on":"",s,null,()=>dsPost({split:s})));pn.appendChild(sp);
   const del=E("div","lbl");
   if(DS.armDel){del.appendChild(E("span","","Delete this frame for good?"));del.appendChild(btn("danger","Delete (D)",null,dsDelete));del.appendChild(btn("","Cancel",null,()=>{DS.armDel=false;dsRender()}))}

@@ -11,18 +11,29 @@ few hundred thousand rows, which an in-memory index serves faster than a query. 
 
 Auto-capture never asks the Coral anything and never touches the disk on the frame path: offer() keeps a few references in memory per camera
 under a small lock and queues the writes to one worker thread (bounded queue, dropped and counted when full). Per camera and UTC day it keeps:
-the best frame of each confirmed-person visit plus a couple more (person_per_day in total), frames whose person/animal box the verifier left
-out as a scene object, a look-alike or a frozen object (negatives for those boxes, negative_per_day), and a few frames with nothing in them,
-split day / night (0.3.70: night = the sun more than 6 degrees below the horizon at the frame's time, when the location is set, or a strictly
-monochrome frame, the infrared look; see light_of). Labels of captured frames are the verifier's own boxes (label_source verifier for
-confirmed-person frames, model otherwise); a relabel through the API makes a frame `human`, and human frames are never evicted.
+the best frame of each confirmed-person visit plus more spread over the visit (person_per_day in total), frames whose person/animal box the
+verifier left out as a scene object, a look-alike or a frozen object (negatives for those boxes, negative_per_day, spread over a run), a few
+frames with nothing in them, split day / night (0.3.70: night = the sun more than 6 degrees below the horizon at the frame's time, when the
+location is set, or a strictly monochrome frame, the infrared look; see light_of), and (0.5.0) candidates of a confirmed animal or moving
+vehicle whose box has not moved for minutes (kind scene_object, reason static: the bag on the balcony scored as a cat all night). Labels of
+captured frames are the verifier's own boxes (label_source verifier for confirmed-person frames, model otherwise); a relabel through the API
+makes a frame `human` (and `edited`), and human frames are never evicted.
+
+Validate answers (0.5.0, answer()): the journal's frames of an answered episode (best, first, last, snapshots) are stored with what the
+answer says is there: no box for a class the answer says is absent, the model's boxes for the classes it says are present (label_source
+human when every one of them has a box in the frame; otherwise kind needs_boxes, label_source model, to be drawn in the Dataset tab). The
+rows carry `episode`; a changed answer updates them in place (the same image is the same row), a withdrawn one (label null) removes what it
+added and restores a frame that was there before it. A frame a person edited in the Dataset tab is never touched by an answer again.
 
 Size cap: max_bytes (dataset_max_gb). Above it the store evicts, empty frames first, then negatives, then person frames, oldest first in each,
 never a human-labelled one. When only human frames are left, new frames are refused (counted) instead."""
 import hashlib, io, json, logging, os, queue, re, tarfile, threading, time
+import math
+from collections import OrderedDict
 import cv2
 import numpy as np
-from defaults import DATASET as DS
+from defaults import DATASET as DS, MOVE_DIAG_FRAC
+from geom import iou, moved
 from yolo_edgetpu import LABELS17
 import sun
 
@@ -30,10 +41,13 @@ log = logging.getLogger("dataset")
 ID_RE = re.compile(r"^[0-9a-f]{20}$")
 CAM_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 SOURCES = ("verifier", "journal", "nvr", "upload")
-KINDS = ("person", "negative", "scene_object", "empty")
+KINDS = ("person", "negative", "scene_object", "empty", "object", "needs_boxes")       # 0.5.0: object = animal / vehicle frames, needs_boxes = to draw
 LABEL_SOURCES = ("model", "verifier", "human")
 SPLITS = ("train", "val", "test")
-EVICT_ORDER = {"empty": 0, "negative": 1, "scene_object": 1, "person": 2}
+EVICT_ORDER = {"empty": 0, "negative": 1, "scene_object": 1, "person": 2, "object": 2, "needs_boxes": 2}
+REASONS = ("visit", "left_out", "empty", "static", "answer")                 # 0.5.0: why the store has a frame (row `reason`)
+GROUPS = ("person", "vehicle", "animal")
+VEHICLE_CLS = ("bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat")
 CLS = {n: i for i, n in enumerate(LABELS17)}
 DROP_MARKS = ("scene", "lookalike", "lookalike_place", "frozen")             # boxes the verifier left out as a known non-person
 LIGHT_RULE = 2                                                              # day/night rule version (0.3.70: sun + strict monochrome)
@@ -72,6 +86,74 @@ def yolo_lines(dets):
             continue
         out.append((CLS[c], (x0 + x1) / 2, (y0 + y1) / 2, x1 - x0, y1 - y0))
     return out
+
+
+def group_of(d):
+    c = d.get("cls")
+    return d.get("group") or ("person" if c == "person" else "vehicle" if c in VEHICLE_CLS else "animal")
+
+
+def reason_of(r):
+    """Why a row is in the store: its `reason` (0.5.0), else what an older captured row implies, else its source (upload, nvr)."""
+    if r.get("reason"):
+        return r["reason"]
+    if r.get("source") == "verifier":
+        return {"person": "visit", "empty": "empty"}.get(r.get("kind"), "left_out")
+    return r.get("source") or "unknown"
+
+
+def answer_plan(m):
+    """What a Validate answer says the frames of episode m show, or None when there is no human answer (label null, or automatic).
+    -> {label, truth, present: groups that are there, absent: groups that are not, unsure: the answer names something without saying
+    what (an older plain label)}. A truth (the Validate answer) decides every group: the ones it names are there, the others are not. A plain
+    label decides the episode's groups only: correct = there (a correct veto: no person or animal), false_alarm = not there, missed /
+    wrong_class = something was there, class unknown."""
+    label = m.get("label")
+    if label is None or m.get("auto"):
+        return None
+    out = {"label": label, "truth": m.get("truth"), "unsure": False}
+    truth = m.get("truth")
+    if isinstance(truth, str) and truth:
+        out["present"] = set() if truth == "empty" else set(truth.split("+")) & set(GROUPS)
+        out["absent"] = set(GROUPS) - out["present"]
+        return out
+    groups = {g for g in (m.get("groups") or ()) if g in GROUPS}
+    vetoed = m.get("outcome") == "vetoed" and m.get("kind") != "unflagged"
+    if label == "correct":
+        out["present"], out["absent"] = (set(), {"person", "animal"}) if vetoed else (groups, set())
+    elif label == "false_alarm":
+        out["present"], out["absent"] = set(), groups
+    elif label == "missed":
+        out["present"] = {g for g in (m.get("detect") or ()) if g in GROUPS} if vetoed else groups
+        out["absent"], out["unsure"] = set(), not out["present"]
+    else:                                                                       # wrong_class: the episode's groups were not it
+        out["present"], out["absent"], out["unsure"] = set(), groups, True
+    return out
+
+
+def answer_frame(plan, dets):
+    """One episode frame under an answer -> (kind, label_source, lines, dropped, missing groups). Boxes of absent groups are dropped (kept in
+    `dropped` when they scored as a detection), the rest are the verifier's label boxes (yolo_lines). Human when every present group has a
+    box and nothing unknown is left; otherwise needs_boxes / model."""
+    dets = [d for d in dets or () if isinstance(d, dict)]
+    absent = plan["absent"]
+    keep = [d for d in dets if group_of(d) not in absent]
+    lines = yolo_lines(keep)
+    have = {("person" if c == 0 else "vehicle" if LABELS17[c] in VEHICLE_CLS else "animal") for c, *_ in lines}
+    missing = sorted(plan["present"] - have)
+    unknown = any(g not in plan["present"] for g in have)                      # a box the answer said nothing about (plain labels only)
+    dropped = [{"cls": d["cls"], "score": round(float(d.get("score", 0)), 3), "box": [round(float(x), 4) for x in d["box"]], "why": "answer"}
+               for d in dets if group_of(d) in absent and d.get("cls") in CLS and isinstance(d.get("box"), (list, tuple)) and len(d["box"]) == 4
+               and float(d.get("score", 0)) >= DS["empty_max_score"]][:20]
+    if missing or plan["unsure"]:
+        return "needs_boxes", "model", lines, dropped, missing or ["?"]
+    if "person" in plan["present"]:
+        kind = "person"
+    elif plan["present"]:
+        kind = "object"
+    else:
+        kind = "negative" if dropped or any(float(d.get("score", 0)) >= DS["empty_max_score"] for d in dets) else "empty"
+    return kind, "model" if unknown else "human", lines, dropped, []
 
 
 def fmt_labels(lines):
@@ -150,8 +232,12 @@ class Dataset:
         self.rows, self.gone = {}, set()              # id -> row; ids deleted by a human (never added back)
         self.bytes = 0
         self.daily = {}                               # (camera, day, bucket) -> frames captured
-        self.visits, self.last_neg, self.last_empty = {}, {}, {}
-        self.counters = {"captured": 0, "dropped": 0, "skipped_full": 0, "duplicates": 0, "evicted": 0}
+        self.visits, self.neg_runs, self.last_empty, self.last_light, self.statics = {}, {}, {}, {}, {}
+        self.counters = {"captured": 0, "dropped": 0, "skipped_full": 0, "duplicates": 0, "evicted": 0, "answers": 0, "withdrawn": 0}
+        self.captured_by = {}                         # reason -> frames added since start (0.5.0)
+        self.answers = OrderedDict()                  # episode id -> journal meta, waiting for the worker (0.5.0)
+        self.answered = {}                            # episode id -> t_ms of the answer last applied (answers.json): a backfill skips them
+        self.episode_frames = None                    # callable(episode id) -> [{name, role, t_ms, jpeg, dets}] or None (the server's journal)
         self._q = queue.Queue(maxsize=DS["queue_max"])
         self._mf, self._worker = None, None
         if not self.enabled:
@@ -160,6 +246,7 @@ class Dataset:
             for d in ("images", "labels", "tmp"):
                 os.makedirs(os.path.join(root, d), exist_ok=True)
             self._load()
+            self._load_answered()
             self._write_yaml()
             for n in os.listdir(os.path.join(root, "tmp")):              # leftovers of an interrupted upload
                 try:
@@ -222,7 +309,7 @@ class Dataset:
         self.bytes = sum(int(r.get("bytes") or 0) for r in self.rows.values())
         for r in self.rows.values():
             if r.get("source") == "verifier":
-                b = self._bucket(r["kind"], r.get("light"))
+                b = self._bucket(r["kind"], r.get("light"), r.get("reason"))
                 k = (r["camera"], day_of(r.get("added_ms") or 0), b)
                 self.daily[k] = self.daily.get(k, 0) + 1
         if lines - len(self.rows) - len(self.gone) > max(DS["compact_dead"], len(self.rows)):
@@ -238,6 +325,20 @@ class Dataset:
                 f.write(json.dumps({"op": "delete", "id": rid}, separators=(",", ":")).encode() + b"\n")
         os.replace(p + ".tmp", p)
         log.info("dataset manifest compacted: %d frames", len(self.rows))
+
+    def _load_answered(self):
+        try:
+            with open(self._path("answers.json")) as f:
+                d = json.load(f)
+            self.answered = {k: v for k, v in d.items() if isinstance(k, str)} if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            self.answered = {}
+
+    def _save_answered(self):
+        if len(self.answered) > 4 * DS["answers_max"]:                       # the newest answers only: the journal keeps two weeks anyway
+            keep = sorted(self.answered.items(), key=lambda kv: kv[1] or 0)[-2 * DS["answers_max"]:]
+            self.answered = dict(keep)
+        self._atomic(self._path("answers.json"), json.dumps(self.answered, separators=(",", ":")).encode())
 
     def _append(self, ev):
         self._mf.write(json.dumps(ev, separators=(",", ":")).encode() + b"\n")
@@ -262,6 +363,7 @@ class Dataset:
                 if item:
                     item[0](*item[1])
                 self._expire_visits()
+                self._process_answers()
             except Exception:
                 log.exception("dataset work failed")
             finally:
@@ -279,6 +381,8 @@ class Dataset:
     def drain(self):
         """Waits until the queued work is done (tests)."""
         self._expire_visits()
+        if self.answers:
+            self._q.put((lambda: None, ()))                                  # wakes the worker, which applies the answers after it
         self._q.join()
 
     def stop(self):
@@ -311,7 +415,7 @@ class Dataset:
             self.counters["evicted"] += 1
         return self.bytes + need <= self.max_bytes
 
-    def _remove(self, rid, op):
+    def _remove(self, rid, op, why=None):
         r = self.rows.pop(rid, None)
         if r is None:
             return False
@@ -325,11 +429,13 @@ class Dataset:
         if op == "delete":
             self.gone.add(rid)
             ev["by"] = "human"
+        if why:
+            ev["why"] = why
         self._append(ev)
         return True
 
     def add(self, jpeg, meta, lines):
-        """Stores one frame. meta: camera, ts, source, kind, label_source, optional split, notes, light, dropped. Returns (status, id):
+        """Stores one frame. meta: camera, ts, source, kind, label_source, optional split, notes, light, dropped, reason, episode. Returns (status, id):
         status added | duplicate | updated (a human label replaced a non-human one) | deleted (a human deleted it before) | full."""
         sha = hashlib.sha256(jpeg).hexdigest()
         rid = sha[:20]
@@ -352,7 +458,7 @@ class Dataset:
                    "source": meta["source"], "kind": meta["kind"], "label_source": meta["label_source"],
                    "split": meta.get("split") or split_of(sha), "notes": meta.get("notes") or "", "boxes": len(lines),
                    "bytes": size, "added_ms": now, "updated_ms": now}
-            for k in ("light", "dropped"):
+            for k in ("light", "dropped", "reason", "episode"):
                 if meta.get(k):
                     row[k] = meta[k]
             self._atomic(self._path("images", rid + ".jpg"), jpeg)
@@ -363,8 +469,13 @@ class Dataset:
             return "added", rid
 
     def _relabel(self, rid, lines, fields):
+        """A person's label (the Dataset tab, the API, a human upload row): human, and `edited` so that no Validate answer changes it again."""
+        return self._set(rid, lines, {"label_source": "human", "edited": True, **fields})
+
+    def _set(self, rid, lines, fields):
+        """Updates one row (lines None = labels unchanged): one manifest update line."""
         r = self.rows[rid]
-        upd = {"label_source": "human", "updated_ms": int(self.clock()), **fields}
+        upd = {"updated_ms": int(self.clock()), **fields}
         if lines is not None:
             txt = fmt_labels(lines).encode()
             self._atomic(self._path("labels", rid + ".txt"), txt)
@@ -465,6 +576,7 @@ class Dataset:
             rows = list(self.rows.values())
             out = {"enabled": self.enabled, "frames": len(rows), "bytes": self.bytes, "max_bytes": self.max_bytes,
                    "over_cap": self.bytes > self.max_bytes, "queue": self._q.qsize(), **self.counters,
+                   "captured_by": dict(self.captured_by), "answers_waiting": len(self.answers),
                    "day_night": "sun+infrared" if self.location else "infrared"}
         if not self.enabled:
             out["reason"] = self.reason
@@ -474,6 +586,10 @@ class Dataset:
             for r in rows:
                 agg[r.get(key)] = agg.get(r.get(key), 0) + 1
             out["by_" + key] = agg
+        out["by_reason"] = {}                                                      # 0.5.0: why each frame is there (reason_of)
+        for r in rows:
+            k = reason_of(r)
+            out["by_reason"][k] = out["by_reason"].get(k, 0) + 1
         out["by_light"] = {}                                                       # 0.4.0: empty frames only carry a light tag
         for r in rows:
             if r.get("light"):
@@ -599,7 +715,9 @@ class Dataset:
 
     # ---------------- auto-capture (frame path: memory only, no disk, no Coral) ----------------
     @staticmethod
-    def _bucket(kind, light=None):
+    def _bucket(kind, light=None, reason=None):
+        if reason == "static":
+            return "static"
         return "empty_" + (light or "day") if kind == "empty" else ("negative" if kind in ("negative", "scene_object") else kind)
 
     def _room(self, cam, bucket, n=1):
@@ -616,12 +734,14 @@ class Dataset:
         return max((float(d.get("score", 0)) for d in dets if d.get("cls") == "person" and d.get("second_look") != "rejected"
                     and not any(d.get(k) for k in NOT_AN_OBJECT) and d.get("lookalike") is None), default=0.0)
 
-    def offer(self, cam, t_ms, jpeg, dets, person):
-        """Called by the frame path for every answered frame. Cheap: a few comparisons under a small lock; the writes go to the worker."""
+    def offer(self, cam, t_ms, jpeg, dets, person, animal=None, vehicle=None):
+        """Called by the frame path for every answered frame. Cheap: a few comparisons under a small lock; the writes go to the worker.
+        person / animal / vehicle: the session snapshot's parts (animal and vehicle for the static candidates, 0.5.0)."""
         if not self.enabled:
             return
         try:
             with self._cap:
+                self._static(cam, int(t_ms), jpeg, dets, animal, vehicle)
                 self._offer(cam, int(t_ms), jpeg, dets, bool((person or {}).get("present")))
         except Exception:
             log.exception("dataset capture failed")
@@ -631,16 +751,18 @@ class Dataset:
         v = self.visits.get(cam)
         if present:
             if v is None:
-                v = self.visits[cam] = {"best": None, "extras": [], "wall": now}
-            v["wall"] = now
+                v = self.visits[cam] = {"best": None, "cands": [], "gap": DS["person_extra_gap_s"] * 1000, "t0": t, "t1": t, "wall": now}
+            v["wall"], v["t1"] = now, t
             s = self._person_score(dets)
             if s >= DS["person_min_score"]:
                 f = (s, t, jpeg, dets)
                 if v["best"] is None or s > v["best"][0]:
                     v["best"] = f
-                ex = v["extras"]
-                if len(ex) <= DS["person_extra"] and (not ex or t - ex[-1][1] >= DS["person_extra_gap_s"] * 1000):
-                    ex.append(f)
+                c = v["cands"]
+                if not c or t - c[-1][1] >= v["gap"]:                     # candidates spread over the whole visit: when full, every
+                    c.append(f)                                            # other one goes and the spacing doubles
+                    if len(c) > DS["person_cand_max"]:
+                        v["cands"], v["gap"] = c[::2], v["gap"] * 2
             return
         if v is not None:
             self._end_visit(cam)
@@ -649,30 +771,90 @@ class Dataset:
         if dropped:
             why = sorted({k for d in dropped for k in DROP_MARKS if d.get(k)})
             key = (cam, ",".join(why))
-            if t - self.last_neg.get(key, -1e18) >= DS["negative_gap_s"] * 1000 and self._room(cam, "negative"):
-                self.last_neg[key] = t
+            run = self.neg_runs.get(key)
+            if run is None or t - run["seen"] > DS["negative_run_idle_s"] * 1000 or t < run["seen"]:
+                run = self.neg_runs[key] = {"n": 0, "last": None, "seen": t}      # a new run: its first frame is taken at once
+            run["seen"] = t
+            gap = min(DS["negative_gap_max_s"], DS["negative_gap_s"] * 2 ** max(0, run["n"] - 1)) * 1000
+            if (run["last"] is None or t - run["last"] >= gap) and self._room(cam, "negative"):
                 kind = "scene_object" if "scene" in why else "negative"
                 drop = [{"cls": d["cls"], "score": round(float(d.get("score", 0)), 3), "box": [round(float(x), 4) for x in d["box"]],
                          "why": next(k for k in DROP_MARKS if d.get(k))} for d in dropped]
                 notes = "left out: " + ", ".join(f"{x['cls']} {x['score']} {x['why']}" for x in drop)
                 if self._post(self._capture, jpeg, {"camera": cam, "ts": t, "source": "verifier", "kind": kind, "label_source": "model",
-                                                    "notes": notes[:500], "dropped": drop}, yolo_lines(dets)):
+                                                    "notes": notes[:500], "dropped": drop, "reason": "left_out"}, yolo_lines(dets)):
                     self._take(cam, "negative")
+                    run["n"] += 1
+                    run["last"] = t
             return
         if all(float(d.get("score", 0)) < DS["empty_max_score"] for d in dets or ()):
             if t - self.last_empty.get(cam, -1e18) >= DS["empty_gap_s"] * 1000 and (self._room(cam, "empty_day") or self._room(cam, "empty_night")):
                 self.last_empty[cam] = t
                 self._post(self._capture_empty, cam, t, jpeg)
 
+    def _static(self, cam, t, jpeg, dets, animal, vehicle):
+        """0.5.0: a confirmed animal, or a vehicle taken as moving, whose box has not moved for static_min_s is a candidate scene object
+        (the black bag on the balcony scored as a cat for 40 minutes every night). A few frames per track, spread, kind scene_object, the
+        box in `dropped` (why static) and out of the labels, label_source model: reviewable in the Dataset tab before anyone answers."""
+        tracks = []
+        if animal and animal.get("present"):
+            tracks += [("animal", tr) for tr in animal.get("tracks") or ()]
+        if vehicle:
+            tracks += [("vehicle", tr) for tr in vehicle.get("tracks") or () if tr.get("state") == "moving"]
+        st = self.statics.get(cam)
+        if not tracks:
+            if st:
+                self.statics.pop(cam, None)
+            return
+        st = self.statics.setdefault(cam, {})
+        seen, limit = set(), MOVE_DIAG_FRAC * math.sqrt(2.0)
+        for g, tr in tracks:
+            box = tr.get("box")
+            if not isinstance(box, (list, tuple)) or len(box) != 4:
+                continue
+            key = (g, tr.get("id"))
+            seen.add(key)
+            s = st.get(key)
+            if s is None or moved(s["box0"], box, limit) or t < s["t0"]:
+                n, last = (s["n"], s["last"]) if s else (0, None)
+                st[key] = {"t0": t, "box0": list(box), "n": n, "last": last}    # it moved: the clock starts again (a walking cat is not static)
+                continue
+            if t - s["t0"] < DS["static_min_s"] * 1000 or s["n"] >= DS["static_per_episode"]:
+                continue
+            if s["last"] is not None and t - s["last"] < DS["static_gap_s"] * 1000:
+                continue
+            if not self._room(cam, "static"):
+                continue
+            same = [d for d in dets or () if group_of(d) == g and isinstance(d.get("box"), (list, tuple)) and len(d["box"]) == 4]
+            d = max(same, key=lambda d: iou(d["box"], box), default=None)
+            if d is None or iou(d["box"], box) < 0.3:
+                continue                                                      # held by the tracker, not seen in this frame: the next one
+            mins = (t - s["t0"]) / 60000.0
+            drop = [{"cls": d["cls"], "score": round(float(d.get("score", 0)), 3), "box": [round(float(x), 4) for x in d["box"]], "why": "static"}]
+            notes = "static %s %.2f, same box for %.0f min (confirmed %s, candidate scene object)" % (d["cls"], float(d.get("score", 0)), mins, g)
+            if self._post(self._capture, jpeg, {"camera": cam, "ts": t, "source": "verifier", "kind": "scene_object", "label_source": "model",
+                                                "notes": notes, "dropped": drop, "reason": "static"}, yolo_lines([x for x in dets if x is not d])):
+                self._take(cam, "static")
+                s["n"] += 1
+                s["last"] = t
+        for key in [k for k in st if k not in seen]:
+            del st[key]
+
     def _end_visit(self, cam):
+        """The best frame of the visit plus person_extra more (one more per person_extra_every_s of visit, up to person_extra_max), evenly
+        spread over the visit's candidates and at least person_extra_gap_s from the best."""
         v = self.visits.pop(cam, None)
         if v is None or v["best"] is None:
             return
         best = v["best"]
-        picks = [best] + [f for f in v["extras"] if abs(f[1] - best[1]) >= DS["person_extra_gap_s"] * 1000][:DS["person_extra"]]
+        n = min(DS["person_extra_max"], DS["person_extra"] + int((v["t1"] - v["t0"]) / 1000.0 // DS["person_extra_every_s"]))
+        pool = [f for f in v["cands"] if f is not best and abs(f[1] - best[1]) >= DS["person_extra_gap_s"] * 1000]
+        if n < len(pool):
+            pool = [pool[round(i * (len(pool) - 1) / (n - 1))] for i in range(n)] if n > 1 else ([pool[len(pool) // 2]] if n else [])
+        picks = [best] + pool
         picks = picks[:self._room(cam, "person", len(picks))]
         for i, (s, t, jpeg, dets) in enumerate(picks):
-            if self._post(self._capture, jpeg, {"camera": cam, "ts": t, "source": "verifier", "kind": "person", "label_source": "verifier",
+            if self._post(self._capture, jpeg, {"camera": cam, "ts": t, "source": "verifier", "kind": "person", "label_source": "verifier", "reason": "visit",
                                                 "notes": ("best" if i == 0 else "extra") + " frame of a confirmed visit, person %.2f" % s}, yolo_lines(dets)):
                 self._take(cam, "person")
 
@@ -686,7 +868,12 @@ class Dataset:
     def _capture(self, jpeg, meta, lines):
         st, _ = self.add(jpeg, meta, lines)
         if st == "added":
-            self.counters["captured"] += 1
+            self._count(meta.get("reason"))
+        return st
+
+    def _count(self, reason):
+        self.counters["captured"] += 1
+        self.captured_by[reason or "other"] = self.captured_by.get(reason or "other", 0) + 1
 
     def _retag_light(self):
         """Worker, at start: re-sorts the stored empty frames into day / night with the current rule (light_of with this location) whenever
@@ -733,8 +920,152 @@ class Dataset:
         if light is None:
             return
         with self._cap:
-            if not self._room(cam, "empty_" + light):
-                return
+            last = self.last_light.get((cam, light))
+            if not self._room(cam, "empty_" + light) or (last is not None and 0 <= t - last < DS["empty_spread_s"] * 1000):
+                return                                                       # spread across the day and the night, not the first ones
+            self.last_light[(cam, light)] = t
             self._take(cam, "empty_" + light)
         self._capture(jpeg, {"camera": cam, "ts": t, "source": "verifier", "kind": "empty", "label_source": "model", "light": light,
-                             "notes": f"empty {light} sample"}, [])
+                             "notes": f"empty {light} sample", "reason": "empty"}, [])
+
+    # ---------------- Validate answers (0.5.0) ----------------
+    @staticmethod
+    def answer_key(m):
+        """The time of an episode's newest answer: what answers.json remembers, so a backfill skips the answers already applied."""
+        labels = m.get("labels") or []
+        return labels[-1].get("t_ms") if labels and isinstance(labels[-1], dict) else None
+
+    def answer(self, meta):
+        """A Validate answer was given, changed or withdrawn (journal on_label; the journal's worker holds its lock: never blocks here).
+        The newest meta of each episode waits in memory for the dataset worker."""
+        if not self.enabled or not isinstance(meta, dict) or not meta.get("id"):
+            return
+        with self._cap:
+            self.answers.pop(meta["id"], None)
+            self.answers[meta["id"]] = meta
+            while len(self.answers) > DS["answers_max"]:
+                self.answers.popitem(last=False)
+                self.counters["dropped"] += 1
+        self._post(lambda: None)                                              # wakes the worker (when the queue is full it comes anyway)
+
+    def backfill_answers(self, metas):
+        """Queues the human answers of the journal not applied yet (once per start): a new store, or answers given while it was off."""
+        n = 0
+        for m in metas:
+            if self.enabled and m.get("label") is not None and not m.get("auto") and self.answered.get(m.get("id"), -1) != self.answer_key(m):
+                self.answer(m)
+                n += 1
+        return n
+
+    def _process_answers(self):
+        """Worker: applies the waiting answers, oldest first."""
+        done = False
+        while True:
+            with self._cap:
+                if not self.answers:
+                    break
+                _, meta = self.answers.popitem(last=False)
+            try:
+                self._apply_answer(meta)
+            except Exception:
+                log.exception("dataset answer of %s failed", meta.get("id"))
+            done = True
+        if done:
+            try:
+                with self.lock:
+                    self._save_answered()
+            except OSError as e:
+                log.error("dataset answers.json not written: %s", e)
+
+    def _answer_frames(self, eid):
+        """The episode's frames to store: best, first, last, then snapshots by time; one per answer_min_gap_s of frame time (the first in
+        that order wins), at most answer_max_frames."""
+        frames = self.episode_frames(eid) if self.episode_frames is not None else None
+        if frames is None:
+            return None
+        order = {"best": 0, "first": 1, "last": 2}
+        out = []
+        for f in sorted(frames, key=lambda f: (order.get(f.get("role"), 3), f.get("t_ms") or 0)):
+            if not is_jpeg(f.get("jpeg")):
+                continue
+            t = f.get("t_ms") or 0
+            if any(abs(t - (o.get("t_ms") or 0)) < DS["answer_min_gap_s"] * 1000 for o in out):
+                continue
+            out.append(f)
+            if len(out) >= DS["answer_max_frames"]:
+                break
+        return out
+
+    def _apply_answer(self, m):
+        eid, cam = m["id"], m.get("camera") or "unknown"
+        plan = answer_plan(m)
+        want = {}
+        if plan is not None:
+            frames = self._answer_frames(eid)
+            if frames is None:                                                # the episode is gone from the journal: nothing to read
+                self.answered[eid] = self.answer_key(m)
+                return
+            what = plan["truth"] or plan["label"]
+            for f in frames:
+                kind, src, lines, dropped, missing = answer_frame(plan, f.get("dets"))
+                sha = hashlib.sha256(f["jpeg"]).hexdigest()
+                notes = f"Validate: {what} ({plan['label']}), episode {eid}, {f.get('role') or 'frame'}"
+                if kind == "needs_boxes":
+                    notes = "needs_boxes: " + "+".join(missing) + " | " + notes
+                want[sha[:20]] = (f["jpeg"], {"camera": cam, "ts": f.get("t_ms"), "source": "journal", "kind": kind, "label_source": src,
+                                              "notes": notes[:500], "dropped": dropped, "reason": "answer", "episode": eid}, lines)
+        added = changed = removed = 0
+        with self.lock:
+            for r in [r for r in self.rows.values() if r.get("episode") == eid]:
+                if r["id"] in want or r.get("edited"):
+                    continue
+                removed += self._unanswer(r)
+            for rid, (jpeg, meta, lines) in want.items():
+                if rid in self.gone:
+                    continue                                                  # a person deleted it: never back
+                r = self.rows.get(rid)
+                if r is None:
+                    st, _ = self.add(jpeg, meta, lines)
+                    if st == "added":
+                        added += 1
+                        self._count("answer")
+                    continue
+                if r.get("edited") or (r.get("episode") in (None, "") and r.get("label_source") == "human"):
+                    continue                                                  # a person's own labels win over any answer
+                fields = {k: meta[k] for k in ("kind", "label_source", "notes", "reason", "episode")}
+                fields["dropped"] = meta["dropped"] or None
+                if r.get("episode") in (None, ""):                            # a frame the store had before the answer: remembered, restored
+                    fields["pre"] = {k: r.get(k) for k in ("kind", "label_source", "notes", "reason", "dropped")}
+                    fields["pre"]["labels"] = self._labels_of(rid)
+                if any(r.get(k) != v for k, v in fields.items() if k != "pre") or self._label_text(rid) != fmt_labels(lines):
+                    self._set(rid, lines, fields)
+                    changed += 1
+        self.answered[eid] = self.answer_key(m)
+        self.counters["answers"] += 1
+        log.info("dataset: answer of %s (%s): %d added, %d updated, %d removed", eid, (plan or {}).get("truth") or (plan or {}).get("label"),
+                 added, changed, removed)
+
+    def _label_text(self, rid):
+        try:
+            with open(self._path("labels", rid + ".txt")) as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def _labels_of(self, rid):
+        try:
+            with open(self._path("labels", rid + ".txt")) as f:
+                return [[int(p[0])] + [float(v) for v in p[1:]] for p in (l.split() for l in f) if len(p) == 5]
+        except (OSError, ValueError):
+            return []
+
+    def _unanswer(self, r):
+        """Undoes what an answer did to one row: a frame the store had before goes back to what it was, one the answer added goes."""
+        pre = r.get("pre")
+        if isinstance(pre, dict):
+            lines = [tuple(x) for x in pre.get("labels") or []]
+            self._set(r["id"], lines, {**{k: pre.get(k) for k in ("kind", "label_source", "notes", "reason", "dropped")}, "episode": None, "pre": None})
+            return 0
+        self._remove(r["id"], "evict", "answer withdrawn")
+        self.counters["withdrawn"] += 1
+        return 1

@@ -92,23 +92,32 @@ def test_visit_ends_when_the_camera_goes_silent(tmp_path):
         ds.stop()
 
 
-def test_negatives_rate_limited_and_labelled_without_the_left_out_box(tmp_path):
+def test_negatives_spread_over_a_run_and_labelled_without_the_left_out_box(tmp_path):
     ds = store(tmp_path)
     try:
         car = {"cls": "car", "group": "vehicle", "score": 0.8, "box": [0.0, 0.5, 0.3, 0.9]}
-        for k in range(200):                                                 # a frozen bin all night, 1 frame a minute
+        for k in range(200):                                                 # a frozen bin all night, 1 frame a minute: one run
             ds.offer("cam_a", BASE + k * 60_000, img(k), [person(0.9, frozen=True), car], {"present": False})
         for k in range(200):
             ds.offer("cam_b", BASE + k * 60_000, img(1000 + k), [person(0.9, scene=True)], {"present": False})
         ds.offer("cam_c", BASE, img(5000), [person(0.2, lookalike=0.9)], {"present": False})     # too weak to teach anything
         ds.drain()
         a, b = ds.select(camera="cam_a"), ds.select(camera="cam_b")
-        assert len(a) == DS["negative_per_day"] and all(r["kind"] == "negative" for r in a)    # 200 min / 10 min gap > cap
-        assert len(b) == DS["negative_per_day"] and all(r["kind"] == "scene_object" for r in b)
+        mins = [(r["ts"] - BASE) // 60_000 for r in a]
+        assert mins == [0, 5, 15, 35, 75, 135, 195]                          # at once, then 5 min doubling up to an hour: spread, not 60 copies
+        assert all(r["kind"] == "negative" and r["reason"] == "left_out" for r in a)
+        assert len(b) == len(a) and all(r["kind"] == "scene_object" for r in b)
         assert [r["kind"] for r in ds.select(camera="cam_c")] == ["empty"]          # a 0.2 box is nothing: an empty sample at most
         assert a[0]["dropped"][0]["why"] == "frozen" and a[0]["label_source"] == "model"
         with open(os.path.join(ds.root, "labels", a[0]["id"] + ".txt")) as f:
             assert f.read().split()[0] == "2"                                 # the car only, never the frozen box
+        for k in range(DS["negative_per_day"] + 10):                         # separate runs (more than run_idle apart): each one at once
+            ds.offer("cam_d", BASE + k * (DS["negative_run_idle_s"] + 60) * 1000, img(20_000 + k), [person(0.9, lookalike=0.9)], {"present": False})
+            if k % 20 == 19:
+                ds.drain()
+        ds.drain()
+        assert len(ds.select(camera="cam_d")) == DS["negative_per_day"]       # the daily cap
+        assert ds.stats()["by_reason"]["left_out"] == 2 * len(a) + DS["negative_per_day"]
     finally:
         ds.stop()
 
@@ -122,6 +131,10 @@ def test_empty_frames_sampled_per_day_and_light(tmp_path):
         rows = ds.select(kind="empty")
         lights = sorted(r["light"] for r in rows)
         assert lights == ["day"] * DS["empty_per_day"]["day"] + ["night"] * DS["empty_per_day"]["night"]
+        for light in ("day", "night"):                                       # spread: never two of one light within empty_spread_s
+            ts = sorted(r["ts"] for r in rows if r["light"] == light)
+            assert min(b - a for a, b in zip(ts, ts[1:])) >= DS["empty_spread_s"] * 1000
+        assert all(r["reason"] == "empty" for r in rows)
         ds.offer("cam_a", BASE + 100 * 3_600_000, img(777), [{"cls": "car", "group": "vehicle", "score": 0.3, "box": [0, 0, .1, .1]}], {"present": False})
         ds.drain()
         assert len(ds.select(kind="empty")) == len(rows)                     # a box at 0.25+ is not empty
@@ -507,3 +520,211 @@ def test_options_validation():
                 {"dataset_latitude": 45, "dataset_longitude": -181}, {"dataset_latitude": "north", "dataset_longitude": 9}):
         with pytest.raises(SV.OptionsError):
             SV.parse_options({"token": "x", **bad})
+
+
+# ---------------- 0.5.0: spread visits, static objects, Validate answers ----------------
+def test_a_long_visit_gives_more_frames_spread_over_it(tmp_path):
+    ds = store(tmp_path)
+    try:
+        for k in range(600):                                                 # a 10-minute visit, a frame a second, the best at minute 5
+            ds.offer("cam_a", BASE + k * 1000, img(k), [person(0.95 if k == 300 else 0.7)], {"present": True})
+        ds.offer("cam_a", BASE + 601_000, img(9999), [], {"present": False})
+        ds.drain()
+        rows = ds.select(kind="person")
+        assert len(rows) == 1 + DS["person_extra_max"]
+        ts = sorted((r["ts"] - BASE) // 1000 for r in rows)
+        assert ts[0] < 60 and ts[-1] > 540 and 300 in ts                      # from the start to the end, and the best
+        assert min(b - a for a, b in zip(ts, ts[1:])) >= 30                   # distinct looks, not a burst
+        assert all(r["reason"] == "visit" for r in rows)
+    finally:
+        ds.stop()
+
+
+def cat(box=(0.6, 0.6, 0.7, 0.7), score=0.38):
+    return {"cls": "cat", "group": "animal", "score": score, "box": list(box)}
+
+
+def test_a_static_confirmed_animal_is_a_scene_object_candidate(tmp_path):
+    ds = store(tmp_path)
+    try:
+        car = {"cls": "car", "group": "vehicle", "score": 0.8, "box": [0.0, 0.5, 0.3, 0.9]}
+        for k in range(40):                                                  # the bag on the balcony: a cat for 40 minutes, a frame a minute
+            t = BASE + k * 60_000
+            ds.offer("cam_a", t, img(k), [cat(), car], {"present": False}, {"present": True, "tracks": [{"id": 7, "cls": "cat", "box": [0.6, 0.6, 0.7, 0.7]}]},
+                     {"tracks": [{"id": 1, "cls": "car", "state": "parked", "box": car["box"]}]})
+            b = [0.02 * (k % 8) * 3, 0.6, 0.1 + 0.02 * (k % 8) * 3, 0.7]          # a cat walking up and down: never static
+            ds.offer("cam_b", t, img(500 + k), [cat(b, 0.8)], {"present": False}, {"present": True, "tracks": [{"id": 3, "cls": "cat", "box": b}]})
+        ds.drain()
+        rows = [r for r in ds.select(camera="cam_a") if r.get("reason") == "static"]
+        assert [(r["ts"] - BASE) // 60_000 for r in rows] == [2, 12, 22]      # after 2 min still, then 10 min apart, 3 per track
+        assert all(r["kind"] == "scene_object" and r["label_source"] == "model" and r["dropped"][0]["why"] == "static" for r in rows)
+        with open(os.path.join(ds.root, "labels", rows[0]["id"] + ".txt")) as f:
+            assert [l.split()[0] for l in f] == ["2"]                         # the parked car stays a car, the static cat is left out
+        assert not [r for r in ds.select(camera="cam_b") if r.get("reason") == "static"]
+        mv = [{"id": 5, "cls": "car", "state": "moving", "box": [0.3, 0.3, 0.5, 0.5]}]   # a "moving" car that does not move
+        for k in range(5):
+            ds.offer("cam_c", BASE + k * 60_000, img(800 + k), [{"cls": "car", "group": "vehicle", "score": 0.6, "box": [0.3, 0.3, 0.5, 0.5]}],
+                     {"present": False}, {"present": False, "tracks": []}, {"tracks": mv})
+        ds.drain()
+        assert [r["dropped"][0]["cls"] for r in ds.select(camera="cam_c") if r.get("reason") == "static"] == ["car"]
+        assert ds.stats()["captured_by"]["static"] == 4
+    finally:
+        ds.stop()
+
+
+def pbox(score=0.9):
+    return person(score, (0.4, 0.3, 0.5, 0.8))
+
+
+class Episodes:
+    """Stands in for the server's journal reader: episode id -> frames."""
+    def __init__(self):
+        self.eps = {}
+
+    def __call__(self, eid):
+        return self.eps.get(eid)
+
+
+def episode(seed, dets_by_role, t0=BASE):
+    out, roles = [], list(dets_by_role)
+    for i, role in enumerate(roles):
+        out.append({"name": role, "role": "snapshot" if role.startswith("s") else role, "t_ms": t0 + i * 10_000, "jpeg": img(seed + i), "dets": dets_by_role[role]})
+    return out
+
+
+def meta(eid, label, truth=None, groups=("person",), outcome="confirmed", kind="camera", t=1):
+    m = {"id": eid, "camera": "cam_a", "label": label, "groups": list(groups), "outcome": outcome, "kind": kind, "labels": [{"label": label, "t_ms": t}]}
+    if truth:
+        m["truth"] = truth
+    return m
+
+
+def answered(ds, m):
+    ds.answer(m)
+    ds.drain()
+    return sorted(ds.select(), key=lambda r: r["ts"])
+
+
+def test_answer_plans():
+    P = DSM.answer_plan
+    assert P({"label": None}) is None and P({"label": "correct", "auto": {"ref": "x"}}) is None
+    p = P({"label": "false_alarm", "truth": "empty", "groups": ["animal"]})
+    assert p["present"] == set() and p["absent"] == {"person", "vehicle", "animal"}
+    p = P({"label": "wrong_class", "truth": "animal", "groups": ["person"]})
+    assert p["present"] == {"animal"} and p["absent"] == {"person", "vehicle"}
+    assert P({"label": "correct", "outcome": "vetoed", "kind": "camera"})["absent"] == {"person", "animal"}         # a correct veto
+    assert P({"label": "false_alarm", "groups": ["animal"]})["absent"] == {"animal"}                               # a plain label: its groups only
+    assert P({"label": "wrong_class", "groups": ["person"]})["unsure"] is True
+    assert P({"label": "missed", "outcome": "vetoed", "kind": "camera", "detect": ["person"]})["present"] == {"person"}
+
+
+def test_a_false_alarm_answer_stores_the_episode_as_human_negatives(tmp_path):
+    ds, eps = store(tmp_path), Episodes()
+    ds.episode_frames = eps
+    try:
+        frames = episode(100, {"first": [cat(score=0.35)], "best": [cat(score=0.43)], "last": [cat(score=0.33)], "s01": [cat(score=0.4)]})
+        frames[3]["t_ms"] = frames[1]["t_ms"] + 500                          # a snapshot half a second from best: one look
+        frames.append({**frames[0]})                                         # the same image twice: one row
+        eps.eps["ep-bag-01"] = frames
+        rows = answered(ds, meta("ep-bag-01", "false_alarm", "empty", groups=["animal"]))
+        assert len(rows) == 3 and {r["kind"] for r in rows} == {"negative"} and {r["label_source"] for r in rows} == {"human"}
+        assert all(r["boxes"] == 0 and r["episode"] == "ep-bag-01" and r["reason"] == "answer" and r["source"] == "journal" for r in rows)
+        assert all(r["dropped"][0]["cls"] == "cat" and r["dropped"][0]["why"] == "answer" for r in rows)
+        assert ds.stats()["by_reason"] == {"answer": 3} and ds.counters["answers"] == 1
+        ds.add(img(9), {"camera": "cam_a", "ts": BASE, "source": "upload", "kind": "empty", "label_source": "model"}, [])
+        assert ds._evict(10 ** 12) is False and all(ds.rows.get(r["id"]) for r in rows)    # human: never evicted
+    finally:
+        ds.stop()
+
+
+def test_a_changed_verdict_updates_the_same_frames_and_null_withdraws_them(tmp_path):
+    ds, eps = store(tmp_path), Episodes()
+    ds.episode_frames = eps
+    try:
+        eps.eps["ep-door-01"] = episode(200, {"first": [pbox(0.7)], "best": [pbox(0.9)], "last": []})
+        rows = answered(ds, meta("ep-door-01", "false_alarm", "empty"))
+        ids = [r["id"] for r in rows]
+        assert [r["kind"] for r in rows] == ["negative", "negative", "empty"] and all(r["label_source"] == "human" for r in rows)
+        rows = answered(ds, meta("ep-door-01", "correct", "person", t=2))   # Change: there was a person after all
+        assert [r["id"] for r in rows] == ids                                # the same rows, never duplicates
+        assert [r["kind"] for r in rows[:2]] == ["person", "person"] and all(r["label_source"] == "human" and r["boxes"] == 1 for r in rows[:2])
+        assert rows[2]["kind"] == "needs_boxes" and rows[2]["label_source"] == "model" and rows[2]["notes"].startswith("needs_boxes: person")
+        with open(os.path.join(ds.root, "labels", ids[0] + ".txt")) as f:
+            assert f.read().startswith("0 0.450000 0.550000")
+        assert ds.relabel(ids[2], {"labels": [[0, 0.5, 0.5, 0.1, 0.4]], "kind": "person"})[0] == 200    # drawn in the Dataset tab
+        ds.delete(ids[1])
+        rows = answered(ds, meta("ep-door-01", None, t=3))                   # the answer withdrawn
+        assert [r["id"] for r in rows] == [ids[2]] and rows[0]["label_source"] == "human"      # only the frame a person edited stays
+        assert ds.counters["withdrawn"] == 1
+        rows = answered(ds, meta("ep-door-01", "correct", "person", t=4))   # answered again: the deleted frame never comes back
+        assert sorted(r["id"] for r in rows) == sorted([ids[0], ids[2]]) and ds.get(ids[2])["labels"] == [[0, 0.5, 0.5, 0.1, 0.4]]
+    finally:
+        ds.stop()
+
+
+def test_an_answer_on_a_frame_already_captured_is_undone_on_withdrawal(tmp_path):
+    ds, eps = store(tmp_path), Episodes()
+    ds.episode_frames = eps
+    try:
+        eps.eps["ep-yard-01"] = episode(300, {"best": [pbox(0.9), cat(score=0.6)]})
+        jp = eps.eps["ep-yard-01"][0]["jpeg"]
+        _, rid = ds.add(jp, {"camera": "cam_a", "ts": BASE, "source": "verifier", "kind": "person", "label_source": "verifier", "reason": "visit"},
+                        [(0, .45, .55, .1, .5), (10, .65, .65, .1, .1)])
+        rows = answered(ds, meta("ep-yard-01", "wrong_class", "animal"))    # a cat, no person
+        assert len(rows) == 1 and rows[0]["id"] == rid and rows[0]["kind"] == "object" and rows[0]["label_source"] == "human"
+        assert [l[0] for l in ds.get(rid)["labels"]] == [10] and rows[0]["dropped"][0]["cls"] == "person"
+        rows = answered(ds, meta("ep-yard-01", None, t=2))
+        assert len(rows) == 1 and rows[0]["kind"] == "person" and rows[0]["label_source"] == "verifier" and rows[0]["reason"] == "visit"
+        assert [l[0] for l in ds.get(rid)["labels"]] == [0, 10] and rows[0].get("episode") is None
+    finally:
+        ds.stop()
+
+
+def test_answers_survive_a_restart_and_the_backfill_skips_applied_ones(tmp_path):
+    ds, eps = store(tmp_path), Episodes()
+    ds.episode_frames = eps
+    eps.eps["ep-a-0001"] = episode(400, {"best": [pbox()]})
+    eps.eps["ep-b-0001"] = episode(500, {"best": [cat()]})
+    a = meta("ep-a-0001", "correct", "person")
+    answered(ds, a)
+    ds.stop()
+    ds2 = store(tmp_path)
+    ds2.episode_frames = eps
+    try:
+        assert ds2.rows[next(iter(ds2.rows))]["episode"] == "ep-a-0001"
+        b = meta("ep-b-0001", "false_alarm", "empty", groups=["animal"])
+        auto = {**meta("ep-c-0001", "correct"), "auto": {"ref": "empty"}}
+        assert ds2.backfill_answers([a, b, auto]) == 1                       # a was applied before the restart, auto is no answer
+        ds2.drain()
+        assert sorted(r["episode"] for r in ds2.select()) == ["ep-a-0001", "ep-b-0001"]
+        assert ds2.backfill_answers([{**a, "labels": [{"label": "correct", "t_ms": 99}]}]) == 1      # a newer answer is applied again
+    finally:
+        ds2.stop()
+
+
+def test_a_validate_answer_through_the_journal_feeds_the_store():
+    root = tempfile.mkdtemp(prefix="ds_")
+    b = Box({"dataset_enabled": True, "dataset_root": root})
+    try:
+        JS = {"Content-Type": "application/json"}
+        eid = "ds-answer-0001"
+        b.req("POST", "/v1/cameras/balcony_1/episodes", json.dumps({"id": eid, "action": "start", "t_ms": BASE, "mode": "gate", "kind": "unflagged", "groups": ["animal"]}).encode(), JS)
+        for k in range(3):
+            b.app.journal.record_frame("balcony_1", BASE + k * 5000, img(600 + k), [cat(score=0.45 if k == 1 else 0.4)])   # first, best, last
+        b.req("POST", "/v1/cameras/balcony_1/episodes", json.dumps({"id": eid, "action": "end", "t_ms": BASE + 20_000, "outcome": "confirmed",
+                                                                     "timeline_event": {"t_ms": BASE + 1000, "text": "confirmed animal"}}).encode(), JS)
+        st, r = b.req("POST", f"/v1/journal/{eid}/label", b'{"truth": "empty"}', JS)
+        assert st == 200 and r["label"] == "false_alarm"
+        b.app.dataset.drain()
+        rows = b.app.dataset.select(source="journal")
+        assert len(rows) == 3 and all(x["kind"] == "negative" and x["label_source"] == "human" and x["episode"] == eid for x in rows)
+        st, r = b.req("GET", "/v1/dataset?limit=0")
+        assert r["by_reason"] == {"answer": 3} and r["captured_by"] == {"answer": 3}
+        assert b.app.backfill_dataset() == 0                                 # applied already
+        b.req("POST", f"/v1/journal/{eid}/label", b'{"truth": "animal"}', JS)
+        b.app.dataset.drain()
+        rows = b.app.dataset.select(source="journal")
+        assert len(rows) == 3 and {x["kind"] for x in rows} == {"needs_boxes"}      # a real animal the 0.4 box does not label (floor 0.5)
+    finally:
+        b.app.dataset.stop()
+        b.close()

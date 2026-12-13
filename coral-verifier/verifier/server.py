@@ -323,6 +323,10 @@ class App:
                 log.info("look-alikes learnt from earlier labels: %d", self.backfill_lookalikes())
             except Exception:
                 log.exception("look-alike backfill failed")
+            try:
+                log.info("dataset: earlier Validate answers queued: %d", self.backfill_dataset())
+            except Exception:
+                log.exception("dataset answer backfill failed")
             while not self._stores_stop.is_set():
                 try:
                     meta = self._learn_q.get(timeout=1.0)
@@ -346,6 +350,42 @@ class App:
             self._learn_q.put_nowait(meta)
         except queue.Full:
             log.warning("look-alike learning queue full: label of %s not learnt", meta.get("id"))
+        self.dataset.answer(meta)                                             # 0.5.0: the answer's frames into the training dataset
+
+    def episode_frames(self, eid):
+        """The journal's stored frames of an episode for the dataset (its worker): [{name, role, t_ms, jpeg, dets}], None when it is gone."""
+        meta = self.journal.get(eid)
+        if meta is None:
+            return None
+        out = []
+        for f in meta.get("frames") or []:
+            pi, pj = self.journal.file(eid, f.get("name"), "jpg"), self.journal.file(eid, f.get("name"), "json")
+            if pi is None:
+                continue
+            try:
+                with open(pi, "rb") as fh:
+                    jpeg = fh.read()
+                dets = []
+                if pj is not None:
+                    with open(pj, "rb") as fh:
+                        dets = json.loads(fh.read()).get("detections") or []
+            except (OSError, ValueError):
+                continue
+            out.append({"name": f.get("name"), "role": f.get("role"), "t_ms": f.get("t_ms"), "jpeg": jpeg, "dets": dets})
+        return out
+
+    def backfill_dataset(self):
+        """Queues the journal's human answers the dataset has not applied yet (once per start; the dataset worker does the work)."""
+        if not self.dataset.enabled:
+            return 0
+        n, off = 0, 0
+        while True:
+            page = self.journal.list(labelled=True, limit=200, offset=off)
+            items = page.get("items") or []
+            n += self.dataset.backfill_answers(sorted(items, key=lambda m: m.get("start_ms") or 0))
+            off += len(items)
+            if not items or off >= page.get("total", 0):
+                return n
 
     def __init__(self, opts, spec, on_fatal=None):
         self.cfg = parse_options(opts)
@@ -372,6 +412,7 @@ class App:
         self.load_lookalikes()
         self.load_scene()
         self.journal.on_label = self._on_label
+        self.dataset.episode_frames = self.episode_frames
         self.ingress_ips = set(DF.JOURNAL["ingress_ips"])
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui.html"), "rb") as f:
             self.ui_html = f.read().replace(b"__VERSION__", VERSION.encode())       # the served page names its version (never a stale page after an update)
@@ -801,7 +842,7 @@ class Handler(BaseHTTPRequestHandler):
                 app.journal.record_frame_async(cam, sn["t"], body, tag_vehicle_tracks(dets, sn["vehicle"].get("tracks")))
             except Exception:
                 log.exception("journal record failed")
-            app.dataset.offer(cam, sn["t"], body, dets, sn["person"])                                  # training-dataset capture (off by default; memory only here)
+            app.dataset.offer(cam, sn["t"], body, dets, sn["person"], sn["animal"], sn["vehicle"])                                  # training-dataset capture (off by default; memory only here)
             shown = dets if verbose else [d for d in live if d["score"] >= REPLY_MIN_SCORE and not d.get("in_vehicle")]
             return {"camera": cam, "t": sn["t"], "coral_ms": round(st["infer_ms"], 1), "queue_ms": round(st["queue_ms"], 1),
                     "decode_ms": round(st["decode_ms"], 2), "preprocess_ms": round(st["preprocess_ms"], 2), "infer_ms": round(st["infer_ms"], 2),
