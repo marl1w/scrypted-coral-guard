@@ -156,6 +156,71 @@ test('burst past its blind window keeps the full rate only while replies show a 
     await eventually(() => s.burst.length === 4, 1000, 'burst off again once the evidence is stale');
 });
 
+test('burst past its blind window keeps the full rate while the camera claims a person', async () => {
+    const h = make({ settings: { mode: 'Gate', frameProcess: 'Keep warm', preRollS: 0, burstBlindMs: 80, burstEvidenceMs: 150 }, fast: true });
+    await eventually(() => ctl.starts.length === 1);
+    const s: any = ctl.starts[0];
+    h.claim('people');
+    h.raw(true);
+    await eventually(() => s.burst.length === 1);
+    s.o.onFrame(J, Date.now());
+    await eventually(() => h.calls.frame.length === 1);
+    h.calls.frame[0].d.res(idleReply);                                // the person is not in the picture yet
+    await sleep(100);                                                 // past the blind window, no evidence
+    s.o.onFrame(J, Date.now());
+    await eventually(() => h.calls.frame.length === 2);
+    assert.deepEqual(s.burst, [true], 'the claim keeps the burst on');
+    assert.equal(h.mixin['bursting'](), true);
+});
+
+test('a person claim arriving after the burst fell back restores the full rate at once (an animal claim does not)', async () => {
+    const g = make({ settings: { mode: 'Gate', frameProcess: 'Keep warm', preRollS: 0, burstBlindMs: 80, burstEvidenceMs: 150 }, fast: true });
+    await eventually(() => ctl.starts.length === 1);
+    const t: any = ctl.starts[0];
+    g.raw(true);                                                      // a motion trigger, no claim yet
+    await eventually(() => t.burst.length === 1);
+    await sleep(100);
+    t.o.onFrame(J, Date.now());
+    await eventually(() => t.burst.length === 2, 1000, 'burst off without evidence or claim');
+    g.claim('dog_cat');                                               // an animal claim is no reason
+    await sleep(20);
+    assert.deepEqual(t.burst, [true, false]);
+    g.claim('people');                                                // the camera now says person: full rate right away
+    await eventually(() => t.burst.length === 3, 1000, 'burst back on with the claim');
+    assert.deepEqual(t.burst, [true, false, true]);
+});
+
+test('a person claim never extends a burst past burstMaxMs', async () => {
+    const h = make({ settings: { mode: 'Gate', frameProcess: 'Keep warm', preRollS: 0, burstMaxMs: 100, burstBlindMs: 20 }, fast: true });
+    await eventually(() => ctl.starts.length === 1);
+    const s: any = ctl.starts[0];
+    h.claim('people');
+    h.raw(true);
+    await eventually(() => s.burst.length === 1);
+    await sleep(120);
+    h.claim('people');                                                // a claim that keeps coming
+    s.o.onFrame(J, Date.now());
+    await eventually(() => s.burst.length === 2);
+    assert.deepEqual(s.burst, [true, false]);
+    assert.equal(h.mixin['bursting'](), false);
+});
+
+test('a person claim does not keep the burst on once confirmed', async () => {
+    const g = make({ settings: { mode: 'Gate', frameProcess: 'Keep warm', preRollS: 0, burstBlindMs: 20 }, fast: true });
+    await eventually(() => ctl.starts.length === 1);
+    const t: any = ctl.starts[0];
+    g.claim('people');
+    g.raw(true);
+    await eventually(() => t.burst.length === 1);
+    t.o.onFrame(J, Date.now());
+    await eventually(() => g.calls.frame.length === 1);
+    g.calls.frame[0].d.res(confirmedReply);
+    await eventually(() => t.burst.length === 2, 1000, 'burst off once confirmed, claim or not');
+    g.claim('people');
+    await sleep(20);
+    assert.deepEqual(t.burst, [true, false]);
+});
+
 test('burst evidence: a parked car or a look-alike is not a subject; a moving vehicle, an animal or a person box is', async () => {
     const h = make({ settings: { mode: 'Gate', frameProcess: 'Keep warm', preRollS: 0, burstBlindMs: 50, burstEvidenceMs: 1000 }, fast: true });
     await eventually(() => ctl.starts.length === 1);

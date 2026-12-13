@@ -2060,6 +2060,8 @@ export class GuardMixin extends SettingsMixinDeviceBase<VideoCamera & MotionSens
             this.applyClaim();
         if (verifiable)
             this.fastPath(data, monoNow()); // after a held-back edge became a trigger: a camera episode needs no fast path
+        if (person && this.scanActive)
+            this.syncBurst(); // a person claim mid-scan restores the full rate now, not at the next idle frame
     }
 
     // ---- Triggers (plugin-wide): Camera motion, Camera AI, Paced ----
@@ -2143,11 +2145,17 @@ export class GuardMixin extends SettingsMixinDeviceBase<VideoCamera & MotionSens
         }, delay);
     }
 
-    /** burst phase of the current scan: fast confirm on, not yet confirmed, within burstMaxMs of the scan start. */
+    /**
+     * burst phase of the current scan: fast confirm on, not yet confirmed, within burstMaxMs of the scan start. Past the blind window
+     * the full rate needs recent evidence, or the camera's own AI claiming a person for this scan: the subject may not be in the
+     * picture yet (a crop of a wider camera that triggered), and the fast rules need several frames within a second once it is.
+     * Claims are rare next to insect and light triggers, and burstUntil still ends the burst, so a claim never extends it.
+     */
     private bursting(now = monoNow()): boolean {
         if (!(this.scanActive && now < this.burstUntil && !this.episode.confirmedGroups && !this.episode.degraded))
             return false;
-        return now - this.burstFrom < DEFAULTS.burstBlindMs || (this.evidenceAt >= this.burstFrom && now - this.evidenceAt <= DEFAULTS.burstEvidenceMs);
+        return now - this.burstFrom < DEFAULTS.burstBlindMs || (this.evidenceAt >= this.burstFrom && now - this.evidenceAt <= DEFAULTS.burstEvidenceMs)
+            || this.personClaimed();
     }
 
     /** switch the warm ffmpeg's JPEG rate to the burst rate and back (best effort; a no-op for streams without the burst filter). */

@@ -26,9 +26,10 @@ export const DEFAULTS = {
     burstDeadlineMs: 300,
     /**
      * Past its first burstBlindMs a burst keeps the full rate only while a reply within the last burstEvidenceMs showed a
-     * person, vehicle or animal (any box, tracked or not); otherwise it falls back to frameIntervalMs until such a reply
-     * arrives. At night most triggers are insects or light and never show one: a full-rate burst for the whole 6 s wait on
-     * each of them kept the Coral 70-80 % busy and pushed requests past frameTimeoutMs (fail open).
+     * person, vehicle or animal (any box, tracked or not), or while the camera's own AI claims a person for the scan (never past
+     * burstMaxMs); otherwise it falls back to frameIntervalMs until such a reply arrives. At night most triggers are insects or
+     * light and never show one: a full-rate burst for the whole 6 s wait on each of them kept the Coral 70-80 % busy and pushed
+     * requests past frameTimeoutMs (fail open).
      */
     burstBlindMs: 1500,
     burstEvidenceMs: 1000,
