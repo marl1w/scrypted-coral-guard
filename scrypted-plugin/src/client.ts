@@ -1,6 +1,8 @@
 // Typed HTTP client for the Coral verifier contract (../coral-verifier/API.md).
 // No Scrypted imports: usable from tests against a mock server.
 
+import { DEFAULTS } from './defaults';
+import { countStall, stalledMs } from './loop';
 import { validCameraId } from './util';
 
 const MAX_BODY_BYTES = 1 << 20;
@@ -158,6 +160,8 @@ const STALL_GRACE_MS = 200;
 export class VerifierError extends Error {
     /** the request was sent a second time after a dropped connection (see request()). */
     retried = false;
+    /** a timeout during which this process's event loop was stalled: the time ran out here, not at the service. */
+    stalled = false;
     constructor(message: string, public status?: number, public timeout = false) {
         super(message);
     }
@@ -266,15 +270,45 @@ export class VerifierClient {
         // A timer that fires late means THIS process was stalled (a CPU-starved box), not that the service was slow: the expired timer
         // runs before the I/O poll phase and would kill a reply already sitting in the socket. Such a timer gets one grace period so
         // pending I/O is read first; a timer that fires on time (the service really is late) aborts at once.
+        // The deadline also leaves out the time this process's own event loop was stalled during the request (loop.ts), up to
+        // DEFAULTS.stallCreditMaxMs: a request that could not even be sent, or whose reply could not be read, because the loop was
+        // not running is not a slow service. A healthy loop accrues no stall time, so the timer then fires exactly as before.
         const startedAt = performance.now();
+        const stall0 = stalledMs(startedAt);
+        const creditMax = Math.max(0, DEFAULTS.stallCreditMaxMs);
+        let due = startedAt + timeoutMs;
+        let stalled = false;
+        let extended = false;
         let late: ReturnType<typeof setTimeout> | undefined;
         let fresh: { close(): Promise<void> } | undefined;
-        const timer = setTimeout(() => {
-            if (performance.now() - startedAt - timeoutMs > STALL_LAG_MS)
+        const onTimer = () => {
+            const now = performance.now();
+            const credit = Math.min(stalledMs(now) - stall0, creditMax);
+            if (credit > 0)
+                stalled = true;
+            const left = startedAt + timeoutMs + credit - now;
+            if (left >= 1) {
+                if (!extended) {
+                    extended = true;
+                    countStall('extended');
+                }
+                due = now + left;
+                timer = setTimeout(onTimer, left);
+                return;
+            }
+            if (now - due > STALL_LAG_MS) {
+                stalled = true;
                 late = setTimeout(() => ac.abort(), STALL_GRACE_MS);
+            }
             else
                 ac.abort();
-        }, timeoutMs);
+        };
+        let timer = setTimeout(onTimer, timeoutMs);
+        const timeoutError = () => {
+            const err = new VerifierError(`timeout after ${timeoutMs} ms${stalled ? ' (event loop stalled)' : ''}`, undefined, true);
+            err.stalled = stalled;
+            return err;
+        };
         try {
             const headers: Record<string, string> = {};
             if (contentType)
@@ -304,7 +338,7 @@ export class VerifierClient {
                         this.countRetry(path, false);
                         continue;
                     }
-                    const err = ac.signal.aborted ? new VerifierError(`timeout after ${timeoutMs} ms`, undefined, true) : new VerifierError(`network error: ${e?.cause?.code || e?.message || e}`);
+                    const err = ac.signal.aborted ? timeoutError() : new VerifierError(`network error: ${e?.cause?.code || e?.message || e}`);
                     err.retried = retried;
                     throw err;
                 }
@@ -332,7 +366,7 @@ export class VerifierClient {
                 text = await readCapped(res, MAX_BODY_BYTES);
             }
             catch (e: any) {
-                throw ac.signal.aborted ? new VerifierError(`timeout after ${timeoutMs} ms`, undefined, true) : new VerifierError(e instanceof VerifierError ? e.message : 'body read failed');
+                throw ac.signal.aborted ? timeoutError() : new VerifierError(e instanceof VerifierError ? e.message : 'body read failed');
             }
             try {
                 return JSON.parse(text) as T;

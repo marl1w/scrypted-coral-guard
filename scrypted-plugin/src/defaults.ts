@@ -81,6 +81,25 @@ export const DEFAULTS = {
      * CPU-starved box (2026-11-20: ~660 fail-opens a day, the service replying in 107 ms median / 246 ms p95). 1500 ms rides those out.
      */
     frameTimeoutMs: 1500,
+    /**
+     * A request's deadline (frameTimeoutMs, timeoutMs) leaves out the time this plugin's own event loop was stalled during it,
+     * at most this much (src/loop.ts): on a CPU-starved box (2026-12-13: stalls of 0.5-6 s following the VM's CPU pressure) a
+     * reply that could not be read because the loop was not running is not a slow service. A healthy loop accrues no stall time.
+     */
+    stallCreditMaxMs: 6000,
+    /**
+     * A frame whose bytes arrived more than this long ago, while the event loop was stalled in between, is dropped instead of
+     * posted (two posting intervals at frameIntervalMs): the verifier would judge a picture of the past, and a newer one follows.
+     * Never applies on a healthy loop, nor to pre-roll frames (old by design).
+     */
+    staleFrameMs: 1000,
+    /**
+     * nice value (0-19) for the plugin's own ffmpeg decoders, set right after each spawn; 0 = leave them at normal priority.
+     * The box's ~50 ffmpeg processes (Scrypted's recording and rebroadcast among them) all run at nice 0 and starve the plugin's
+     * event loop on a busy VM; lowering only ours leaves the camera work as it is and lets the scheduler run the loop first.
+     * The plugin cannot raise its own priority (no CAP_SYS_NICE), only lower its children's.
+     */
+    ffmpegNice: 10,
     /** health / config / reset request timeout, ms. */
     timeoutMs: 2000,
     /** stream requested for analysis: 'default' = the camera's default stream (no destination: attaches to the rebroadcast session Scrypted usually keeps open); 'low-resolution' = that destination. */

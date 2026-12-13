@@ -1,6 +1,30 @@
 // Small pure helpers: clock, secrets masking, id and URL validation.
 
+import os from 'os';
+
 const T0 = Date.now() - performance.now();
+
+let niceWarned = false;
+
+/**
+ * Lower a child process's CPU priority to `nice` (0 or less = leave it). Only lowering is possible without CAP_SYS_NICE, which is
+ * all this needs. A failure (EPERM, the child already gone: ESRCH) leaves it at normal priority and is logged once per process.
+ */
+export function lowerPriority(pid: number | undefined, nice: number, log?: (msg: string) => void): boolean {
+    if (!pid || !(nice > 0))
+        return false;
+    try {
+        os.setPriority(pid, Math.min(19, Math.round(nice)));
+        return true;
+    }
+    catch (e: any) {
+        if (!niceWarned) {
+            niceWarned = true;
+            log?.(`could not lower the ffmpeg priority to nice ${nice} (${e?.code || e?.message || e}): it runs at normal priority (logged once)`);
+        }
+        return false;
+    }
+}
 
 /** Monotonic clock in unix-ms scale: immune to wall-clock steps (NTP, manual changes). */
 export function monoNow(): number {

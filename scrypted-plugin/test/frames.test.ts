@@ -458,3 +458,28 @@ test('frames: the camera options win over a rebroadcast session that still repor
     assert.ok(got.length > 1, `every-frame mode has no arrival-time gap filter: bunched real frames all pass (got ${got.length})`);
     f.stop(); await f.exited;
 });
+
+test('the ffmpeg decoder is started at the nice value asked (spy on os.setPriority); none asked = normal priority', async () => {
+    setup();
+    const { startFrames } = loadFrames();
+    const os = require('os');
+    const orig = os.setPriority;
+    const calls: [number, number][] = [];
+    os.setPriority = (pid: number, n: number) => { calls.push([pid, n]); };
+    try {
+        const logs: string[] = [];
+        const con = { log: (m: string) => logs.push(m), warn: (m: string) => logs.push(m) } as any;
+        const fsx = await startFrames({ camera: {} as any, inputUrl: 'rtsp://cam/live', nice: 10, intervalMs: 1000, prebufferMs: 0, maxWidth: 640, quality: 85, console: con, onFrame: () => { } });
+        await sleep(200);
+        const pid = Number(fs.readFileSync(path.join(dir, 'pid'), 'utf8'));
+        assert.deepEqual(calls, [[pid, 10]], 'the spawned ffmpeg, right after spawn');
+        assert.ok(logs.some(l => /ffmpeg spawned \(nice 10\)/.test(l)));
+        fsx.stop();
+        await fsx.exited;
+        const f2 = await startFrames({ camera: {} as any, inputUrl: 'rtsp://cam/live', intervalMs: 1000, prebufferMs: 0, maxWidth: 640, quality: 85, console: con, onFrame: () => { } });
+        assert.equal(calls.length, 1, 'no nice option: not touched');
+        f2.stop();
+        await f2.exited;
+    }
+    finally { os.setPriority = orig; }
+});

@@ -3,8 +3,11 @@
 // frame is already a JPEG the service analysed, so no stream is opened and nothing is decoded in Node.
 
 import child_process from 'child_process';
-import os from 'os';
 import { jpegDimensions } from './jpeg';
+import { lowerPriority } from './util';
+
+/** nice value of the annotation ffmpeg: always low, it is never on the frame path. */
+const ANNOTATE_NICE = 10;
 
 /** The contract's limit for an image topic (docs/contract.md of scrypted-mqtt-ha). */
 export const MAX_IMAGE_BYTES = 1024 * 1024;
@@ -61,7 +64,7 @@ export function annotateJpeg(ffmpegPath: string, jpeg: Buffer, boxes: DrawBox[],
         let cp: child_process.ChildProcessWithoutNullStreams;
         try { cp = child_process.spawn(ffmpegPath, args, { stdio: 'pipe' }); }
         catch (e) { resolve({ error: (e as Error).message }); return; }
-        try { if (cp.pid) os.setPriority(cp.pid, 10); } catch { /* not permitted: normal priority */ }
+        lowerPriority(cp.pid, ANNOTATE_NICE); // failure: normal priority (the frame decoders log it once)
         const chunks: Buffer[] = [];
         let size = 0, done = false, stderr = Buffer.alloc(0);
         const finish = (r: Annotated) => {

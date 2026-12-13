@@ -8,8 +8,22 @@ import { PresenceSensor } from './presence-sensor';
 import { parseTamperNativeId, tamperName, tamperNativeId, TamperSensor } from './tamper-sensor';
 import { maskUrls, monoNow } from './util';
 import { monitorEventLoopDelay } from 'perf_hooks';
+import { StallCounts, stalledMs, takeStallCounts } from './loop';
 /** event-loop stalls longer than this are logged (once a minute at most, see GuardProvider.watchStalls) */
 const STALL_LOG_MS = 500;
+
+/**
+ * The once-a-minute stall line, or undefined when there is nothing to say: the worst stall and p99 (as before), the total stall time,
+ * and what the stalls cost the verification, counted apart from verifier failures (stale frames dropped, deadlines extended by the
+ * stall time, timeouts that were stalls).
+ */
+export function stallLogLine(maxMs: number, p99Ms: number, meanMs: number, totalMs: number, c: StallCounts): string | undefined {
+    const late = c.staleFrames + c.extended + c.stalledTimeouts;
+    if (maxMs <= STALL_LOG_MS && !late)
+        return undefined;
+    return `event loop stalled up to ${Math.round(maxMs)} ms in the last minute (p99 ${Math.round(p99Ms)} ms, mean ${Math.round(meanMs)} ms, ${Math.round(totalMs)} ms stalled in all)`
+        + `; stall-caused lateness: ${c.staleFrames} stale frames dropped, ${c.extended} requests given the stall time, ${c.stalledTimeouts} timeouts during a stall (skipped frames, not verifier failures)`;
+}
 import { AddonEntity, MqttAddon, slug } from './mqtt-addon';
 import { ANNOTATE_QUALITY, ANNOTATE_QUALITY_SMALLER, annotateJpeg, DrawBox, TOO_LARGE } from './annotate';
 import { renderOverview } from './overview';
@@ -249,10 +263,12 @@ export class GuardProvider extends ScryptedDeviceBase implements MixinProvider, 
         let h: ReturnType<typeof monitorEventLoopDelay>;
         try { h = monitorEventLoopDelay({ resolution: 20 }); h.enable(); }
         catch { return; }
+        let stall0 = stalledMs();
         const t = setInterval(() => {
-            const max = h.max / 1e6;
-            if (max > STALL_LOG_MS)
-                this.console.warn(`event loop stalled up to ${Math.round(max)} ms in the last minute (p99 ${Math.round(h.percentile(99) / 1e6)} ms, mean ${Math.round(h.mean / 1e6)} ms): frame requests may time out`);
+            const line = stallLogLine(h.max / 1e6, h.percentile(99) / 1e6, h.mean / 1e6, stalledMs() - stall0, takeStallCounts());
+            stall0 = stalledMs();
+            if (line)
+                this.console.warn(line);
             h.reset();
         }, 60_000);
         t.unref?.();

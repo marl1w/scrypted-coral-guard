@@ -10,6 +10,11 @@ import { randomUUID } from 'crypto';
 import { EpisodeEvent, FrameReply, groupOf, slugify, TrackerConfig, VerifierError } from './client';
 /** consecutive frame timeouts that fail a camera open; a single one is a skipped frame (2026-11-20: process stalls on a busy box). */
 const FAIL_OPEN_AFTER_TIMEOUTS = 2;
+/**
+ * consecutive timeouts during which this process's event loop was stalled (VerifierError.stalled) that fail a camera open: each one
+ * is a skipped frame (the time ran out here, not at the service), but a service that hangs while the box is starved still fails open.
+ */
+const FAIL_OPEN_AFTER_STALLED_TIMEOUTS = 4;
 import { DEFAULTS } from './defaults';
 import { CameraStatus, StatusState } from './status';
 import { backoffMs, Effects, Episode, Group, vehicleView, VEHICLE_HOLD_WINDOW_MS, EpisodeConfig, EpisodeSummary, formatSummary, Mode } from './episode';
@@ -26,9 +31,21 @@ import type { Box } from './status';
 import { PixelGate } from './gate';
 import { TamperChange, TamperDetector, TamperSnapshot } from './tamper';
 import { boxMoved, maskUrls, monoNow, validCameraId, validStreamUrl } from './util';
+import { countStall, stalledMs } from './loop';
 /** a reported person moved when two box sides travelled more than this (normalised): the verifier's vehicle limit, 0.03 of the frame diagonal. */
 const REPORTED_MOVE = 0.03 * Math.SQRT2;
 import type { GlobalConfig, GuardProvider } from './main';
+
+/** a frame waiting to be posted. Live frames carry `at` (monotonic arrival of their bytes) and `stall` (stalledMs() then); pre-roll and snapshots do not. */
+interface QueuedFrame { jpeg: Buffer; t: number; at?: number; stall?: number }
+
+/**
+ * A live frame older than DEFAULTS.staleFrameMs whose wait included an event-loop stall: drop it rather than post a picture of the
+ * past. Both conditions, so a healthy loop never drops (a frame waiting for a slow reset is still posted), nor pre-roll.
+ */
+export function staleFrame(f: QueuedFrame, now: number, stall = stalledMs()): boolean {
+    return f.at !== undefined && f.stall !== undefined && now - f.at > DEFAULTS.staleFrameMs && stall > f.stall;
+}
 
 const DETECT_CHOICES = ['Person', 'Vehicle', 'Animal'];
 const MODES = new Map<string, Mode>([['Off', 'off'], ['Shadow', 'shadow'], ['Gate', 'gate']]);
@@ -305,7 +322,8 @@ export class GuardMixin extends SettingsMixinDeviceBase<VideoCamera & MotionSens
     private gateTokensAt = 0;
     private gateChargedUntil = 0;
     /** pre-roll burst waiting to be sent in order; live frames are never queued. */
-    private queue: { jpeg: Buffer; t: number }[] = [];
+    /** frames to post; `at`/`stall` (live frames only): monotonic arrival of the bytes and stalledMs() then, for the stale check in send(). */
+    private queue: QueuedFrame[] = [];
     /** recent frames of the warm process (exact arrival times), oldest first. */
     private ring: { jpeg: Buffer; t: number }[] = [];
     /** scanGen that has a /frame request in flight (one per camera, latest wins). */
@@ -317,7 +335,7 @@ export class GuardMixin extends SettingsMixinDeviceBase<VideoCamera & MotionSens
     private burstFrom = 0;
     private evidenceAt = 0;
     private burstOn = false;
-    private burstNext: { jpeg: Buffer; t: number } | undefined;
+    private burstNext: QueuedFrame | undefined;
     private warmRetry: NodeJS.Timeout | undefined;
     private warmAttempt = 0;
     private resetPromise: Promise<void> = Promise.resolve();
@@ -325,6 +343,7 @@ export class GuardMixin extends SettingsMixinDeviceBase<VideoCamera & MotionSens
     private probeAttempt = 0;
     /** consecutive frame requests that timed out (see FAIL_OPEN_AFTER_TIMEOUTS) */
     private frameTimeouts = 0;
+    private stalledTimeouts = 0;
     private configPosted = false;
     private dupWarned = false;
     private lastPublished = false;
@@ -1284,6 +1303,7 @@ export class GuardMixin extends SettingsMixinDeviceBase<VideoCamera & MotionSens
             hwaccel: true,
             hwFirstFrameMs: HW_PROBE_FIRST_FRAME_MS,
             vaDriver: v.vaDriver || undefined,
+            nice: DEFAULTS.ffmpegNice,
             bySize: DEFAULTS.analysisStreamBySize,
             streamId: this.chosenStream(),
             destination: DEFAULTS.analysisDestination,
@@ -1471,6 +1491,7 @@ export class GuardMixin extends SettingsMixinDeviceBase<VideoCamera & MotionSens
             hwaccel,
             hwFailedBefore: this.hwDisabled,
             vaDriver: v.vaDriver || undefined,
+            nice: DEFAULTS.ffmpegNice,
             bySize: DEFAULTS.analysisStreamBySize,
             streamId: this.chosenStream(),
             onStream: st => {
@@ -1524,7 +1545,7 @@ export class GuardMixin extends SettingsMixinDeviceBase<VideoCamera & MotionSens
                 this.syncBurst(arrivedAt);
                 if (this.clock!.inBurst) {
                     // pre-roll frame: sent in order, immediately, never waiting for the burst to end.
-                    this.queue.push({ jpeg, t });
+                    this.queue.push({ jpeg, t, at: arrivedAt, stall: stalledMs() });
                     while (this.queue.length > BURST_MAX)
                         this.queue.shift();
                     this.kick();
@@ -1537,14 +1558,14 @@ export class GuardMixin extends SettingsMixinDeviceBase<VideoCamera & MotionSens
                     // burst: the newest frame goes as soon as the in-flight reply arrives (latest wins, the one it replaces is skipped)
                     if (this.burstNext)
                         this.apply(this.episode.skip(arrivedAt));
-                    this.burstNext = { jpeg, t };
+                    this.burstNext = { jpeg, t, at: arrivedAt, stall: stalledMs() };
                 }
                 else if (this.busyGen === this.scanGen || this.queue.length) {
                     // one request in flight per camera, latest wins: drop, never queue.
                     this.apply(this.episode.skip(arrivedAt));
                 }
                 else {
-                    this.queue.push({ jpeg, t });
+                    this.queue.push({ jpeg, t, at: arrivedAt, stall: stalledMs() });
                     this.kick();
                 }
             },
@@ -2200,6 +2221,13 @@ export class GuardMixin extends SettingsMixinDeviceBase<VideoCamera & MotionSens
             const item = this.queue.shift();
             if (!item)
                 return;
+            if (staleFrame(item, monoNow())) {
+                // its bytes arrived long ago and the loop was stalled since: a picture of the past, a newer frame follows
+                countStall('staleFrames');
+                this.status.onFrameSkipped();
+                this.apply(this.episode.skip(monoNow()));
+                return;
+            }
             this.episode.posted(monoNow());
             this.lastEpisodePostAt = monoNow();
             if (this.fastGen === gen) this.fast.posted(this.lastEpisodePostAt);
@@ -2235,6 +2263,7 @@ export class GuardMixin extends SettingsMixinDeviceBase<VideoCamera & MotionSens
                 catch (e) { this.warnBadReply(e); }
                 this.probeAttempt = 0; // a real frame succeeded: only now is the service really back
                 this.frameTimeouts = 0;
+                this.stalledTimeouts = 0;
                 let fx: Effects;
                 try {
                     const m = this.masked(reply);
@@ -2253,7 +2282,15 @@ export class GuardMixin extends SettingsMixinDeviceBase<VideoCamera & MotionSens
         }
         catch (e: any) {
             if (gen === this.scanGen && !this.released) {
-                if (e instanceof VerifierError && e.timeout && ++this.frameTimeouts < FAIL_OPEN_AFTER_TIMEOUTS) {
+                const timeout = e instanceof VerifierError && e.timeout;
+                if (timeout && e.stalled && ++this.stalledTimeouts < FAIL_OPEN_AFTER_STALLED_TIMEOUTS) {
+                    // the loop was stalled during the request: the time ran out here, not at the service. Not a verifier failure
+                    // and not counted toward the two-timeouts fail-open; only a long run of them fails open.
+                    countStall('stalledTimeouts');
+                    this.status.onFrameSkipped();
+                    this.apply(this.episode.skip(monoNow()));
+                }
+                else if (timeout && ++this.frameTimeouts < FAIL_OPEN_AFTER_TIMEOUTS) {
                     // one timed-out frame is a skipped frame, not an outage: a stall of this process (CPU-starved box) must not fail the
                     // camera open and fan out into reset / health retries; the next frame decides. A second one in a row fails open.
                     this.status.onFrameSkipped();
@@ -2261,6 +2298,7 @@ export class GuardMixin extends SettingsMixinDeviceBase<VideoCamera & MotionSens
                 }
                 else {
                     this.frameTimeouts = 0;
+                    this.stalledTimeouts = 0;
                     this.queue = [];
                     this.apply(this.episode.failure(maskUrls(e?.message || String(e)), monoNow()));
                 }

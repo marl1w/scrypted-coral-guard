@@ -7,7 +7,7 @@ import child_process from 'child_process';
 import fs from 'fs';
 
 import { JpegSplitter, jpegDimensions, qualityToQscale } from './jpeg';
-import { FFMPEG_PROTOCOL_WHITELIST, maskSecrets, maskUrls, monoNow, validStreamUrl } from './util';
+import { FFMPEG_PROTOCOL_WHITELIST, lowerPriority, maskSecrets, maskUrls, monoNow, validStreamUrl } from './util';
 
 const { mediaManager } = sdk;
 
@@ -64,6 +64,8 @@ export interface FrameOptions {
     destination?: 'default' | 'low-resolution';
     /** fallback after a codec-probe failure: the default stream with a longer probe. */
     longProbe?: boolean;
+    /** nice value set on the ffmpeg right after spawn (0 or unset = normal priority): it yields the CPU to the plugin's event loop. */
+    nice?: number;
     /** second output: tiny grayscale frames (1 fps, area-scaled) for the pixel gate, raw bytes on fd 3. */
     gray?: { width: number; height: number; minGapMs?: number; onGray: (frame: Uint8Array, arrivedAt: number) => void };
 }
@@ -349,6 +351,7 @@ export async function startFrames(o: FrameOptions): Promise<FrameStream> {
     // stdin is a pipe only for the burst commands (ffmpeg reads its interactive commands from it); otherwise ignored as before
     const cp = child_process.spawn(ffmpegPath, args, { env, stdio: [canBurst ? 'pipe' : 'ignore', 'pipe', 'pipe', ...(o.gray ? ['pipe' as const] : [])] }) as unknown as child_process.ChildProcessWithoutNullStreams;
     cp.stdin?.on?.('error', () => { /* ffmpeg gone: a burst command is best effort */ });
+    const niced = lowerPriority(cp.pid, o.nice ?? 0, m => o.console.warn(`frame source: ${m}`));
     let burstOn = false;
     if (o.gray) {
         const { width, height, onGray } = o.gray;
@@ -381,7 +384,7 @@ export async function startFrames(o: FrameOptions): Promise<FrameStream> {
     let stopping = false;
     let lastJpeg = 0;
     const tSpawn = monoNow();
-    o.console.log(`frame source: ${ver.text}; ${source}; +${tResolved - t0} ms stream resolved, +${tSpawn - t0} ms ffmpeg spawned`);
+    o.console.log(`frame source: ${ver.text}; ${source}; +${tResolved - t0} ms stream resolved, +${tSpawn - t0} ms ffmpeg spawned${niced ? ` (nice ${o.nice})` : ''}`);
     cp.stdout.on('data', (d: Buffer) => {
         const now = monoNow();
         if (!gotFrame) {
