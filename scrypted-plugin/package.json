@@ -13,7 +13,8 @@
     "scrypted-debug": "scrypted-debug",
     "scrypted-package-json": "scrypted-package-json",
     "typecheck": "tsc --noEmit",
-    "test": "tsc -p tsconfig.test.json && node --test out-test/test/*.test.js"
+    "test": "tsc -p tsconfig.test.json && node --test out-test/test/*.test.js",
+    "bench:loop": "tsc -p tsconfig.test.json && node out-test/test/bench/loop-bench.js"
   },
   "keywords": [
     "scrypted",

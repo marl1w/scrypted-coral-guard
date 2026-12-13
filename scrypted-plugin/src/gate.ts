@@ -90,11 +90,13 @@ export class PixelGate {
         }
         const { w, h, n, prev, cur, diff, mask } = this;
         const T = this.opts.threshold, G = this.opts.globalLevel;
-        let big = 0;
+        let big = 0, any = 0;
         for (let i = 0; i < n; i++) {
             const d = cur[i] > prev[i] ? cur[i] - prev[i] : prev[i] - cur[i];
             if (d > G) big++;
-            diff[i] = d > T && !mask[i] ? 1 : 0;
+            const on = d > T && !mask[i] ? 1 : 0;
+            diff[i] = on;
+            any |= on;
         }
         const isGlobal = big > this.opts.globalFraction * n;
         if (!this.learned && !isGlobal) this.learnPair();
@@ -105,22 +107,28 @@ export class PixelGate {
             for (let i = 0; i < n; i++) if (mask[i]) diff[i] = 0;
         }
 
-        // 3x3 dilation (separable would need a second buffer; direct is fine at this size)
+        // 3x3 dilation, separable (a row pass into `seen`, which largest() clears before use, then a column pass): the direct
+        // 9-neighbour scan was most of the gate's cost. A frame with no changed pixel (the usual, quiet one) skips it.
         const dil = this.dil;
-        dil.fill(0);
         let changed = 0;
-        for (let y = 0; y < h; y++) {
-            const y0 = y > 0 ? y - 1 : 0, y1 = y < h - 1 ? y + 1 : h - 1;
-            for (let x = 0; x < w; x++) {
-                const i = y * w + x;
-                if (mask[i]) continue;
-                const x0 = x > 0 ? x - 1 : 0, x1 = x < w - 1 ? x + 1 : w - 1;
-                let on = 0;
-                for (let yy = y0; yy <= y1 && !on; yy++) {
-                    const r = yy * w;
-                    for (let xx = x0; xx <= x1; xx++) if (diff[r + xx]) { on = 1; break; }
+        if (!any)
+            dil.fill(0);
+        else {
+            const row = this.seen;
+            for (let y = 0; y < h; y++) {
+                const r = y * w;
+                for (let x = 0; x < w; x++) {
+                    const i = r + x;
+                    row[i] = diff[i] | (x > 0 ? diff[i - 1] : 0) | (x < w - 1 ? diff[i + 1] : 0);
                 }
-                if (on) { dil[i] = 1; changed++; }
+            }
+            for (let y = 0; y < h; y++) {
+                const up = (y > 0 ? y - 1 : 0) * w, mid = y * w, dn = (y < h - 1 ? y + 1 : h - 1) * w;
+                for (let x = 0; x < w; x++) {
+                    const on = mask[mid + x] ? 0 : row[up + x] | row[mid + x] | row[dn + x];
+                    dil[mid + x] = on;
+                    changed += on;
+                }
             }
         }
         const fraction = changed / n;
