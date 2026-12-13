@@ -10,7 +10,8 @@ The tracker values can additionally be overridden per camera through POST /v1/ca
 import os
 
 # Public add-on options: the only keys read from /data/options.json (anything else there is ignored).
-PUBLIC_OPTIONS = ("token", "port", "log_level", "model_url", "model_sha256", "model_token", "dataset_enabled", "dataset_root", "dataset_max_gb")
+PUBLIC_OPTIONS = ("token", "port", "log_level", "model_url", "model_sha256", "model_token", "dataset_enabled", "dataset_root", "dataset_max_gb",
+                  "dataset_latitude", "dataset_longitude")
 
 # Service settings (name -> default). Ranges are enforced by server.parse_options.
 SERVICE = {
@@ -35,6 +36,8 @@ SERVICE = {
     "dataset_enabled": False,
     "dataset_root": "/share/coral-dataset",     # /share: outside the add-on's own storage, part of full Home Assistant backups
     "dataset_max_gb": 10.0,                     # size cap; above it the oldest empty frames go first, human-labelled frames never
+    "dataset_latitude": None,                   # 0.3.70: the location for day / night of empty frames (both or neither; none = by the image only)
+    "dataset_longitude": None,
 }
 
 # Training-dataset store (0.3.69, dataset.py): capture limits per camera and UTC day, label floors, upload limits. Internal constants.
@@ -48,10 +51,12 @@ DATASET = {
     "negative_per_day": 20,         # frames whose person/animal box was left out as a scene object, a look-alike or frozen
     "negative_gap_s": 600.0,        # per camera and reason: one negative per this much frame time (the same bin all night is one sample)
     "negative_min_score": 0.4,      # the left-out box must have scored this much to teach anything
-    "empty_per_day": {"day": 2, "night": 2},     # frames with no box at all, split by colour (infrared = night)
+    "empty_per_day": {"day": 2, "night": 2},     # frames with no box at all, split day / night (dataset.light_of)
     "empty_gap_s": 3600.0,          # one empty candidate per camera per this much frame time (one 1/8-size decode on the worker)
     "empty_max_score": 0.25,        # no box of any group at this score or more (as the journal's auto_det_min)
-    "night_chroma": 6.0,            # mean colour difference below this = an infrared (night) frame
+    "night_sun_deg": -6.0,          # night when the sun is below this elevation at the frame's time (civil twilight; needs the location)
+    "ir_pixel_diff": 2,             # a pixel of the 1/8 decode is grey when max(|R-G|, |G-B|) is at most this (JPEG rounding of a grey image)
+    "ir_share": 0.98,               # night (infrared) when at least this share of the pixels is grey: an IR frame is monochrome by construction
     "label_min": {"person": 0.4, "vehicle": 0.4, "animal": 0.5, "other": 0.5},    # boxes written as labels of a captured frame
     "val_share": 0.1,               # split from the sha256: this share is val, the rest train (uploads may set it)
     "queue_max": 32,                # bounded work queue: captures are dropped (counted) when it is full

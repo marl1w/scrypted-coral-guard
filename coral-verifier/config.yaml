@@ -1,5 +1,5 @@
 name: "Coral Verifier"
-version: "0.3.69"
+version: "0.3.70"
 slug: coral_verifier
 url: "https://github.com/marl1w/scrypted-coral-guard"
 description: "Person/vehicle verifier on a Coral Edge TPU (USB): HTTP API for post-trigger confirmation, see API.md. Owns the Coral exclusively."
@@ -37,6 +37,8 @@ schema:
   dataset_enabled: "bool?"
   dataset_root: "str?"
   dataset_max_gb: "float(0.1,100000)?"
+  dataset_latitude: "float(-90,90)?"
+  dataset_longitude: "float(-180,180)?"
 # Deliberately NOT set: privileged, full_access, apparmor: false, kernel_modules, gpio, udev, uart, devices (no iGPU, no /dev/dri).
 # usb: true -> Supervisor adds a cgroup rule for /dev/bus/usb (libusb access to the Coral, 1a6e:089a before firmware load, 18d1:9302 after).
 # host_network -> the API is reachable on the host's port (default 8750) by Scrypted and Home Assistant.
@@ -56,3 +58,7 @@ schema:
 #   frames per camera and day by itself and takes uploads through the API (API.md "Training dataset"). Off by default: no file is written.
 #   It lives in /share, so FULL Home Assistant backups include it (up to dataset_max_gb, default 10 GB); leave the Share folder out of a
 #   backup to exclude it. Read once at start: change them, then restart the add-on.
+# dataset_latitude / dataset_longitude (0.3.70): optional, both or neither, decimal degrees (north / east positive). Empty frames count as
+#   night when the sun is below civil twilight at the frame's time there, or when the frame is strictly monochrome (infrared). Unset = only
+#   the monochrome test. The add-on has no Home Assistant API access (homeassistant_api is deliberately not set), so it cannot read the
+#   location configured in Home Assistant itself. Read once at start; a change re-sorts the stored empty frames on the next start.

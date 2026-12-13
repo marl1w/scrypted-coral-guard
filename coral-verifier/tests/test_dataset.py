@@ -1,4 +1,5 @@
-"""0.3.69 training-dataset store (dataset.py): capture limits, eviction, uploads, export filters, auth, and nothing written when disabled."""
+"""0.3.69 training-dataset store (dataset.py): capture limits, eviction, uploads, export filters, auth, and nothing written when disabled;
+0.3.70 day / night of empty frames (sun position, strict monochrome) and the re-sort of stored tags."""
 import http.client, io, json, os, tarfile, tempfile
 import cv2, numpy as np
 import pytest
@@ -124,6 +125,121 @@ def test_empty_frames_sampled_per_day_and_light(tmp_path):
         ds.offer("cam_a", BASE + 100 * 3_600_000, img(777), [{"cls": "car", "group": "vehicle", "score": 0.3, "box": [0, 0, .1, .1]}], {"present": False})
         ds.drain()
         assert len(ds.select(kind="empty")) == len(rows)                     # a box at 0.25+ is not empty
+    finally:
+        ds.stop()
+
+
+# ---------------- day / night (0.3.70) ----------------
+import datetime as _dt
+import sun as SUN
+
+LOC = (45.0, 9.0)                                                        # a generic place in the tests, nobody's home
+
+
+def utc(*a):
+    return int(_dt.datetime(*a, tzinfo=_dt.timezone.utc).timestamp() * 1000)
+
+
+def grey_daylight(seed, quality=90, tint=(5, 0, -3)):
+    """An overcast winter scene: grey, low contrast, per-pixel noise, and the small consistent tint (R, G, B levels) real daylight keeps."""
+    rng = np.random.default_rng(seed)
+    h, w = 480, 640
+    base = np.linspace(80, 170, w)[None, :] + np.linspace(-20, 20, h)[:, None] + rng.normal(0, 8, (h, w))
+    a = np.stack([base + tint[2], base + tint[1], base + tint[0]], -1) + rng.normal(0, 1.5, (h, w, 3))   # BGR
+    return cv2.imencode(".jpg", a.clip(0, 255).astype(np.uint8), [cv2.IMWRITE_JPEG_QUALITY, quality])[1].tobytes()
+
+
+def infrared(seed, quality=90):
+    """An infrared frame: one grey channel copied to R, G and B (what the camera's encoder writes), any content."""
+    rng = np.random.default_rng(seed)
+    g = (np.linspace(30, 200, 640)[None, :] + rng.normal(0, 12, (480, 640))).clip(0, 255).astype(np.uint8)
+    return cv2.imencode(".jpg", np.repeat(g[..., None], 3, -1), [cv2.IMWRITE_JPEG_QUALITY, quality])[1].tobytes()
+
+
+def mean_chroma(jpeg):
+    """The 0.3.69 measure (mean channel difference of the 1/8 decode; night below 6)."""
+    f = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_REDUCED_COLOR_8).astype(np.int16)
+    return (np.abs(f[..., 0] - f[..., 1]).mean() + np.abs(f[..., 1] - f[..., 2]).mean()) / 2.0
+
+
+def test_grey_daylight_is_day_and_infrared_is_night_by_the_image_alone():
+    for q in (75, 90, 95):
+        for seed in range(3):
+            day, ir = grey_daylight(seed, q), infrared(seed, q)
+            assert mean_chroma(day) < 6.0                                  # 0.3.69 called this frame night
+            assert DSM.mono_share(day) < 0.5 and DSM.light_of(day) == "day"
+            assert DSM.mono_share(ir) >= 0.99 and DSM.light_of(ir) == "night"
+    assert DSM.light_of(b"\xff\xd8 not a jpeg") is None
+
+
+def test_sun_decides_when_the_location_is_set():
+    noon, midnight = utc(2026, 12, 13, 11, 0), utc(2026, 12, 13, 22, 0)
+    colour = img(5)
+    assert DSM.light_of(grey_daylight(1), noon, LOC) == "day"
+    assert DSM.light_of(colour, midnight, LOC) == "night"                 # dark: a colour night view with lights on is still night
+    assert DSM.light_of(colour, midnight) == "day"                        # without a location only the image decides
+    assert DSM.light_of(infrared(1), noon, LOC) == "night"                # infrared at noon (a dark corner): monochrome still wins
+    dusk = SUN.sun_times(noon, *LOC, depression=6.0)[1]                   # civil dusk: night starts there, not at sunset
+    assert DSM.light_of(colour, int(dusk - 120_000), LOC) == "day" and DSM.light_of(colour, int(dusk + 120_000), LOC) == "night"
+
+
+def hm(ms):
+    return _dt.datetime.fromtimestamp(ms / 1000, _dt.timezone.utc).strftime("%H:%M")
+
+
+def near(ms, expect_hm, minutes=5):
+    h, m = map(int, expect_hm.split(":"))
+    ref = ms - ms % DAY + (h * 60 + m) * 60_000
+    return abs(ms - ref) <= minutes * 60_000
+
+
+def test_sun_times_match_the_almanac():
+    # London (51.5074 N, 0.1278 W), almanac times in UTC: midsummer 03:43 / 20:21, midwinter 08:04 / 15:53
+    for day, rise, set_ in ((utc(2026, 6, 21, 12), "03:43", "20:21"), (utc(2026, 12, 21, 12), "08:04", "15:53")):
+        r, s_ = SUN.sun_times(day, 51.5074, -0.1278)
+        assert near(r, rise) and near(s_, set_), (hm(r), hm(s_))
+    # 45.0 N 9.0 E: the Milan almanac (05:34 / 21:15 CEST on 21 June) moved to this point, and 13 December
+    r, s_ = SUN.sun_times(utc(2026, 6, 21, 12), *LOC)
+    assert near(r, "03:37") and near(s_, "19:14"), (hm(r), hm(s_))
+    r, s_ = SUN.sun_times(utc(2026, 12, 13, 12), *LOC)
+    assert near(r, "06:53") and near(s_, "15:42"), (hm(r), hm(s_))
+    for t in (r, s_):                                                     # self-consistent: the sun's centre 0.833 deg down at both
+        assert abs(SUN.elevation(t, *LOC) + 0.833) < 0.05
+    assert SUN.elevation(utc(2026, 12, 13, 11, 24), *LOC) > 20 and SUN.elevation(utc(2026, 12, 13, 23, 24), *LOC) < -60
+    assert SUN.sun_times(utc(2026, 6, 21, 12), 78.2, 15.6) is None       # polar day: no sunrise
+    assert SUN.elevation(utc(2026, 6, 21, 23), 78.2, 15.6) > 0           # ... and the sun is up at midnight
+
+
+def test_stored_empty_tags_are_redone_once_at_start(tmp_path):
+    noon = utc(2026, 12, 13, 11, 0)
+    ds = Dataset(str(tmp_path / "ds"), 10 ** 9, True, clock=Clock(noon + 3_600_000), start=False)    # no worker: nothing re-sorted yet
+    try:
+        ids = []
+        for k in range(3):                                                # what 0.3.69 wrote: grey midday frames tagged night
+            st, rid = ds.add(grey_daylight(10 + k), {"camera": "cam_a", "ts": noon + k * 600_000, "source": "verifier", "kind": "empty",
+                                                      "label_source": "model", "light": "night"}, [])
+            ids.append(rid)
+        st, ir_id = ds.add(infrared(20), {"camera": "cam_a", "ts": noon, "source": "verifier", "kind": "empty", "label_source": "model",
+                                          "light": "night"}, [])
+    finally:
+        ds.stop()
+    assert not os.path.exists(tmp_path / "ds" / "light.json")             # the state before 0.3.70: no marker
+    mf = tmp_path / "ds" / "manifest.jsonl"
+    before = mf.read_text().count("\n")
+    for loc in (LOC, LOC):                                                # the second start with the same rule and place does nothing
+        ds = Dataset(str(tmp_path / "ds"), 10 ** 9, True, clock=Clock(noon + 3_600_000), location=loc)
+        try:
+            ds.drain()
+            assert [ds.get(i)["light"] for i in ids] == ["day"] * 3 and ds.get(ir_id)["light"] == "night"
+            day = DSM.day_of(noon + 3_600_000)
+            assert ds.daily[("cam_a", day, "empty_day")] == 3 and ds.daily[("cam_a", day, "empty_night")] == 1
+            assert ds.stats()["day_night"] == "sun+infrared"
+        finally:
+            ds.stop()
+        assert mf.read_text().count("\n") == before + 3                  # one update line per changed frame, once
+    ds = Dataset(str(tmp_path / "ds"), 10 ** 9, True, clock=Clock(noon + 3_600_000))
+    try:                                                                  # the replayed manifest keeps the fixed tags
+        assert [ds.get(i)["light"] for i in ids] == ["day"] * 3
     finally:
         ds.stop()
 
@@ -338,6 +454,11 @@ def test_options_validation():
     assert SV.parse_options({"token": "x"})["dataset_enabled"] is False
     assert SV.parse_options({"token": "x"})["dataset_root"] == "/share/coral-dataset"
     assert SV.parse_options({"token": "x"})["dataset_max_gb"] == 10.0
-    for bad in ({"dataset_root": "relative/path"}, {"dataset_root": "/share/../etc"}, {"dataset_max_gb": 0}):
+    assert SV.parse_options({"token": "x"})["dataset_location"] is None
+    assert SV.parse_options({"token": "x", "dataset_latitude": 45.0, "dataset_longitude": "9.0"})["dataset_location"] == (45.0, 9.0)
+    assert SV.parse_options({"token": "x", "dataset_latitude": "", "dataset_longitude": None})["dataset_location"] is None
+    for bad in ({"dataset_root": "relative/path"}, {"dataset_root": "/share/../etc"}, {"dataset_max_gb": 0},
+                {"dataset_latitude": 45.0}, {"dataset_longitude": 9.0}, {"dataset_latitude": 91, "dataset_longitude": 9},
+                {"dataset_latitude": 45, "dataset_longitude": -181}, {"dataset_latitude": "north", "dataset_longitude": 9}):
         with pytest.raises(SV.OptionsError):
             SV.parse_options({"token": "x", **bad})

@@ -172,7 +172,8 @@ def test_defaults_are_the_validated_values():
     d = st["defaults"]
     assert (d.start_thr, d.cont_thr, d.confirm_n, d.confirm_m, d.hold_s, d.still_s, d.still_hold_s, d.max_hold_s, d.parked_after_s, d.session_ttl_s) == \
         (0.65, 0.2, 2, 3, 8, 3, 30, 600, 120, 120)
-    assert DF.PUBLIC_OPTIONS == ("token", "port", "log_level", "model_url", "model_sha256", "model_token", "dataset_enabled", "dataset_root", "dataset_max_gb") and d.second_look is True
+    assert DF.PUBLIC_OPTIONS == ("token", "port", "log_level", "model_url", "model_sha256", "model_token", "dataset_enabled", "dataset_root", "dataset_max_gb",
+                                  "dataset_latitude", "dataset_longitude") and d.second_look is True
 
 
 def test_config_yaml_exposes_only_the_known_options():
@@ -190,7 +191,8 @@ def test_config_yaml_exposes_only_the_known_options():
     # coral_max_clock (0.3.68) is read by run.sh/clock.sh at start, not by the service: it is not one of PUBLIC_OPTIONS
     # dataset_* (0.3.69): the optional training-dataset store, off by default; the only reason for the share mapping
     assert keys("options") == ["token", "port", "log_level", "coral_max_clock", "dataset_enabled", "dataset_root", "dataset_max_gb"]
-    assert keys("schema") == ["token", "port", "log_level", "model_url", "model_sha256", "model_token", "coral_max_clock", "dataset_enabled", "dataset_root", "dataset_max_gb"]
+    assert keys("schema") == ["token", "port", "log_level", "model_url", "model_sha256", "model_token", "coral_max_clock", "dataset_enabled", "dataset_root", "dataset_max_gb",
+                              "dataset_latitude", "dataset_longitude"]                  # 0.3.70: optional location, schema only
     assert "dataset_enabled: false" in txt and 'dataset_root: "/share/coral-dataset"' in txt and "dataset_max_gb: 10" in txt
     assert re.search(r"^map:\n  - type: share\n    read_only: false\n", txt, re.M)
     assert 'token: "password"' in txt and "port: 8750" in txt and "log_level: info" in txt and 'model_token: "password?"' in txt

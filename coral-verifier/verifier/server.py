@@ -122,6 +122,21 @@ def parse_options(opts):
         raise OptionsError(f"option dataset_root={root!r} must be an absolute path such as /share/coral-dataset")
     st["dataset_root"] = os.path.normpath(root)
     st["dataset_max_gb"] = num("dataset_max_gb", 0.1, 100000.0)
+    loc = []
+    for key, lim in (("dataset_latitude", 90.0), ("dataset_longitude", 180.0)):     # 0.3.70: optional, both or neither
+        v = merged.get(key, D_[key])
+        if v is None or (isinstance(v, str) and not v.strip()):
+            continue
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            raise OptionsError(f"option {key}={v!r} is not a number")
+        if not math.isfinite(v) or not -lim <= v <= lim:
+            raise OptionsError(f"option {key}={v} must be between {-lim:g} and {lim:g}")
+        loc.append(v)
+    if len(loc) == 1:
+        raise OptionsError("options dataset_latitude and dataset_longitude go together: set both or neither")
+    st["dataset_location"] = tuple(loc) or None
     try:
         st["defaults"] = S.Config().updated({k: merged[k] for k in TRACKER_KEYS if k in merged})
     except ValueError as e:
@@ -349,7 +364,8 @@ class App:
         self.spots_dir = c["spots_root"]
         self.looks_dir = c["lookalikes_root"]
         self.scene_dir = c["scene_root"]
-        self.dataset = Dataset(c["dataset_root"], int(c["dataset_max_gb"] * 1024 ** 3), c["dataset_enabled"], clock=lambda: self.now_ms())
+        self.dataset = Dataset(c["dataset_root"], int(c["dataset_max_gb"] * 1024 ** 3), c["dataset_enabled"], clock=lambda: self.now_ms(),
+                               location=c.get("dataset_location"))
         self._stores_stop = threading.Event()
         self._learn_q = queue.Queue(maxsize=256)
         self.load_spots()

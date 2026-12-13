@@ -13,7 +13,8 @@ Auto-capture never asks the Coral anything and never touches the disk on the fra
 under a small lock and queues the writes to one worker thread (bounded queue, dropped and counted when full). Per camera and UTC day it keeps:
 the best frame of each confirmed-person visit plus a couple more (person_per_day in total), frames whose person/animal box the verifier left
 out as a scene object, a look-alike or a frozen object (negatives for those boxes, negative_per_day), and a few frames with nothing in them,
-split day / night by colour (infrared frames are grey). Labels of captured frames are the verifier's own boxes (label_source verifier for
+split day / night (0.3.70: night = the sun more than 6 degrees below the horizon at the frame's time, when the location is set, or a strictly
+monochrome frame, the infrared look; see light_of). Labels of captured frames are the verifier's own boxes (label_source verifier for
 confirmed-person frames, model otherwise); a relabel through the API makes a frame `human`, and human frames are never evicted.
 
 Size cap: max_bytes (dataset_max_gb). Above it the store evicts, empty frames first, then negatives, then person frames, oldest first in each,
@@ -23,6 +24,7 @@ import cv2
 import numpy as np
 from defaults import DATASET as DS
 from yolo_edgetpu import LABELS17
+import sun
 
 log = logging.getLogger("dataset")
 ID_RE = re.compile(r"^[0-9a-f]{20}$")
@@ -34,6 +36,7 @@ SPLITS = ("train", "val", "test")
 EVICT_ORDER = {"empty": 0, "negative": 1, "scene_object": 1, "person": 2}
 CLS = {n: i for i, n in enumerate(LABELS17)}
 DROP_MARKS = ("scene", "lookalike", "lookalike_place", "frozen")             # boxes the verifier left out as a known non-person
+LIGHT_RULE = 2                                                              # day/night rule version (0.3.70: sun + strict monochrome)
 NOT_AN_OBJECT = ("lookalike", "lookalike_place", "frozen", "scene", "too_big")   # never written as a label
 
 
@@ -104,19 +107,41 @@ def is_jpeg(data):
     return isinstance(data, (bytes, bytearray)) and len(data) > 4 and data[:2] == b"\xff\xd8"
 
 
-def light_of(jpeg):
-    """day | night (infrared frames carry almost no colour) from a 1/8-size decode, or None when it does not decode."""
+def mono_share(jpeg):
+    """Share of the pixels of a 1/8-size decode whose channels agree to within ir_pixel_diff levels (max(|R-G|, |G-B|)), or None when it
+    does not decode. An infrared frame is grey by construction: R = G = B up to JPEG rounding, so nearly every pixel agrees. Grey winter
+    daylight has a low mean colour too, but a small, consistent tint on most pixels (sky, grass, walls), which this measure sees and a mean
+    saturation does not (0.3.69 called 6 of 12 midday frames night)."""
     img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_REDUCED_COLOR_8)
     if img is None:
         return None
     f = img.astype(np.int16)
-    chroma = (np.abs(f[..., 0] - f[..., 1]).mean() + np.abs(f[..., 1] - f[..., 2]).mean()) / 2.0
-    return "night" if chroma < DS["night_chroma"] else "day"
+    d = np.maximum(np.abs(f[..., 2] - f[..., 1]), np.abs(f[..., 1] - f[..., 0]))
+    return float((d <= DS["ir_pixel_diff"]).mean())
+
+
+def sun_is_down(t_ms, location):
+    """True when the sun is below civil twilight (night_sun_deg) at t_ms seen from location (lat, lon); None without a location."""
+    if not location:
+        return None
+    return sun.elevation(t_ms, location[0], location[1]) < DS["night_sun_deg"]
+
+
+def light_of(jpeg, t_ms=None, location=None):
+    """day | night, or None when the image does not decode. Night when it is dark (the sun below civil twilight at the frame's time, only
+    with a location) OR the frame is strictly monochrome (infrared: at least ir_share of the pixels grey to within ir_pixel_diff)."""
+    share = mono_share(jpeg)
+    if share is None:
+        return None
+    if t_ms is not None and sun_is_down(t_ms, location):
+        return "night"
+    return "night" if share >= DS["ir_share"] else "day"
 
 
 class Dataset:
-    def __init__(self, root, max_bytes, enabled=False, clock=None, start=True):
+    def __init__(self, root, max_bytes, enabled=False, clock=None, start=True, location=None):
         self.root, self.max_bytes = root, int(max_bytes)
+        self.location = (float(location[0]), float(location[1])) if location else None     # (lat, lon) for day / night, or None
         self.clock = clock or (lambda: time.time() * 1000.0)
         self.enabled = bool(enabled)
         self.reason = None if enabled else "disabled"
@@ -149,6 +174,7 @@ class Dataset:
             self._worker = threading.Thread(target=self._run, name="dataset", daemon=True)
             self._worker.start()
             self._post(self._evict_locked, 0)
+            self._post(self._retag_light)
 
     # ---------------- persistence ----------------
     def _path(self, *p):
@@ -438,7 +464,8 @@ class Dataset:
         with self.lock:
             rows = list(self.rows.values())
             out = {"enabled": self.enabled, "frames": len(rows), "bytes": self.bytes, "max_bytes": self.max_bytes,
-                   "over_cap": self.bytes > self.max_bytes, "queue": self._q.qsize(), **self.counters}
+                   "over_cap": self.bytes > self.max_bytes, "queue": self._q.qsize(), **self.counters,
+                   "day_night": "sun+infrared" if self.location else "infrared"}
         if not self.enabled:
             out["reason"] = self.reason
             return out
@@ -657,8 +684,48 @@ class Dataset:
         if st == "added":
             self.counters["captured"] += 1
 
+    def _retag_light(self):
+        """Worker, at start: re-sorts the stored empty frames into day / night with the current rule (light_of with this location) whenever
+        the rule or the location changed since the last pass (marker file light.json). Fixes the tags of older versions and of a location
+        set later; a changed tag is one manifest update line and moves the frame between the day and night counts of its day."""
+        mark = {"rule": LIGHT_RULE, "location": list(self.location) if self.location else None}
+        p = self._path("light.json")
+        try:
+            with open(p) as f:
+                if json.load(f) == mark:
+                    return
+        except (OSError, ValueError):
+            pass
+        changed = 0
+        with self.lock:
+            rows = [r for r in self.rows.values() if r.get("kind") == "empty" and r.get("light")]
+        for r in rows:
+            try:
+                with open(self._path("images", r["id"] + ".jpg"), "rb") as f:
+                    light = light_of(f.read(), r.get("ts"), self.location)
+            except OSError:
+                continue
+            if light is None or light == r.get("light"):
+                continue
+            with self.lock:
+                if self.rows.get(r["id"]) is not r:
+                    continue
+                old = r["light"]
+                upd = {"light": light, "updated_ms": int(self.clock())}
+                r.update(upd)
+                self._append({"op": "update", "id": r["id"], **upd})
+            if r.get("source") == "verifier":
+                day = day_of(r.get("added_ms") or 0)
+                with self._cap:
+                    ko, kn = (r["camera"], day, "empty_" + old), (r["camera"], day, "empty_" + light)
+                    self.daily[ko] = max(0, self.daily.get(ko, 0) - 1)
+                    self.daily[kn] = self.daily.get(kn, 0) + 1
+            changed += 1
+        self._atomic(p, json.dumps(mark).encode())
+        log.info("dataset day/night tags checked: %d empty frames, %d changed", len(rows), changed)
+
     def _capture_empty(self, cam, t, jpeg):
-        light = light_of(jpeg)
+        light = light_of(jpeg, t, self.location)
         if light is None:
             return
         with self._cap:
