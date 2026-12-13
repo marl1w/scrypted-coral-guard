@@ -22,3 +22,12 @@ def _no_frozen_objects(request, monkeypatch):
     import defaults
     if request.module.__name__.split(".")[-1] != "test_frozen":
         monkeypatch.setitem(defaults.FROZEN, "enabled", False)
+
+
+@pytest.fixture(autouse=True)
+def _no_scene_objects(request, monkeypatch):
+    """0.3.67 scene objects (defaults.SCENE) are off in the tests written before it, like the frozen rule: their synthetic people stand on
+    pixel-identical boxes for long stretches of frame time. tests/test_scene.py tests them with them on."""
+    import defaults
+    if request.module.__name__.split(".")[-1] != "test_scene":
+        monkeypatch.setitem(defaults.SCENE, "enabled", False)

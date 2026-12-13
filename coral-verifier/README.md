@@ -41,6 +41,8 @@ Exposure hardening: JPEG only (FFD8 and a parsable frame header, dimensions chec
 
 Still objects (0.3.65): a person box that was already in the episode's first frame, before anything moved, and stays put (>= 95 % overlap) is a still object such as a bin or an appliance: it is marked `frozen` and never confirms. Once it moves, or when the camera's own AI says person, it counts as usual; someone who walks in always counts, also at the same place. The second look also never raises a box whose own score is below 0.25. Details in API.md.
 
+Scene objects (0.3.67): the verifier learns by itself what belongs to each camera's view. A person or animal box that stays at the same place with the same look for 15 minutes (a bag, a garden ornament, a sofa) becomes a scene object and never confirms again; anything that moves there, looks different, or that the camera's own AI calls a person restarts that clock, and someone in front of the object still counts. Objects not seen for 3 days are forgotten, so there is nothing to mark or maintain. Details in API.md.
+
 Micro-benchmark of the non-Coral cost per frame: `tests/bench_overhead.py` (fake TPU with instant invoke).
 
 ## Install

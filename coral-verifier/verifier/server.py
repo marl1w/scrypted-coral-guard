@@ -59,7 +59,7 @@ def marks_back(dets, live):
     for d in dets:
         v = next((x for x in live if x is not d and x.get("box") is d.get("box")), None)
         if v is not None:
-            for k in ("lookalike", "lookalike_place", "in_vehicle", "frozen"):
+            for k in ("lookalike", "lookalike_place", "in_vehicle", "frozen", "scene"):
                 if k in v:
                     d[k] = v[k]
 
@@ -108,6 +108,7 @@ def parse_options(opts):
     st["journal_root"] = str(merged.get("journal_root", D_["journal_root"]))
     st["spots_root"] = str(merged.get("spots_root", D_["spots_root"]))
     st["lookalikes_root"] = str(merged.get("lookalikes_root", D_["lookalikes_root"]))
+    st["scene_root"] = str(merged.get("scene_root", D_["scene_root"]))
     try:
         st["defaults"] = S.Config().updated({k: merged[k] for k in TRACKER_KEYS if k in merged})
     except ValueError as e:
@@ -182,6 +183,12 @@ class App:
 
     def save_lookalikes(self):
         self._save_store(self.looks_dir, self.registry.lookalikes_dirty(), "look-alikes")
+
+    def load_scene(self):
+        self._load_store(self.scene_dir, self.registry.scene_restore, "scene objects")
+
+    def save_scene(self):
+        self._save_store(self.scene_dir, self.registry.scene_dirty(), "scene objects")
 
     @staticmethod
     def wrong_groups(meta):
@@ -281,6 +288,7 @@ class App:
             while not self._stores_stop.wait(every_s):
                 self.save_spots()
                 self.save_lookalikes()
+                self.save_scene()
 
         def learner():
             try:
@@ -303,6 +311,7 @@ class App:
         self._stores_stop.set()
         self.save_spots()
         self.save_lookalikes()
+        self.save_scene()
 
     def _on_label(self, meta):
         try:
@@ -326,10 +335,12 @@ class App:
         self.journal = Journal(c["journal_root"], clock=lambda: self.now_ms())
         self.spots_dir = c["spots_root"]
         self.looks_dir = c["lookalikes_root"]
+        self.scene_dir = c["scene_root"]
         self._stores_stop = threading.Event()
         self._learn_q = queue.Queue(maxsize=256)
         self.load_spots()
         self.load_lookalikes()
+        self.load_scene()
         self.journal.on_label = self._on_label
         self.ingress_ips = set(DF.JOURNAL["ingress_ips"])
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui.html"), "rb") as f:
@@ -562,6 +573,17 @@ class Handler(BaseHTTPRequestHandler):
                             return
                         forgot = app.registry.lookalikes_forget(cam)
                         app.save_lookalikes()
+                        return self._send(200, {"camera": cam, "forgotten": forgot})
+                    return self._reject(405, {"error": "method not allowed"})
+                if sub == "scene":
+                    if method == "GET":                                      # 0.3.67: learnt scene objects and what is being learnt
+                        objs, learning = app.registry.scene_describe(cam)
+                        return self._send(200, {"camera": cam, "scene": objs, "learning": learning})
+                    if method == "POST":                                     # forget this camera's scene objects
+                        if not isinstance(self._read_body(MAX_JSON_BYTES, False), bytes):
+                            return
+                        forgot = app.registry.scene_forget(cam)
+                        app.save_scene()
                         return self._send(200, {"camera": cam, "forgotten": forgot})
                     return self._reject(405, {"error": "method not allowed"})
                 if sub == "config":

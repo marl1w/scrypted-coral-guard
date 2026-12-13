@@ -22,6 +22,7 @@ SERVICE = {
     "journal_root": "/data/journal",
     "spots_root": "/data/spots",    # known parking spots, one JSON per camera (overridable for tests/dev only)
     "lookalikes_root": "/data/lookalikes",    # known look-alikes, one JSON per camera (overridable for tests/dev only)
+    "scene_root": "/data/scene",    # 0.3.67 scene objects, one JSON per camera (overridable for tests/dev only)
     "jpeg_reduce": False,           # JPEG reduced-size decode changes pixels on duo frames: off
     "max_cameras": 64,
     "max_image_pixels": 16 * 1024 * 1024,    # 16 MP decompression-bomb guard
@@ -103,6 +104,8 @@ TRACKER = {
     "parking_spots": True,
     # Known look-alikes (0.3.31, see lookalikes.py): person/animal boxes learnt from the user's false_alarm labels are ignored where they stand.
     "lookalikes": True,
+    # Scene objects (0.3.67, see scene.py): a person/animal box that stays put with the same look for an hour is learnt as part of the scene.
+    "scene_objects": True,
     # Groups the camera detects (0.3.44, the plugin's "Detect" setting): the others are dropped before the trackers, left out of replies and of the
     # review, and kept in the journal marked `not_detected` (a grill scored as a car on a camera that never sees cars).
     "detect_person": True,
@@ -189,6 +192,11 @@ BUSY_DEPTH = 1
 # moves (overlap below FROZEN["iou"] but still FROZEN["moved_iou"] or more) it counts like any detection for the rest of the episode. Live 23-24 Nov:
 # the night false alarms on a black bin stayed at 0.98-1.00 of their pre-roll box, real people standing still at 0.50-0.87.
 FROZEN = {"enabled": True, "iou": 0.95, "moved_iou": 0.5}
+# 0.3.67 scene objects (scene.py): learnt without labels. A candidate (same group, IoU >= iou, look >= thr) seen unchanged for learn_s, at least
+# min_hits times, never more than stale_s apart, becomes a scene object; something at its place that moved (moved_iou <= IoU < iou), looks
+# different, or a camera AI claim of its group restarts that clock. Objects unseen for forget_s are forgotten. Boxes over max_area never learnt.
+SCENE = {"enabled": True, "iou": 0.9, "moved_iou": 0.5, "thr": 0.85, "learn_s": 900.0, "min_hits": 60, "stale_s": 300.0,
+         "forget_s": 3 * 86400.0, "max": 32, "max_looks": 4, "max_cands": 64, "max_area": 0.25}
 SECOND_LOOK = {"max": 2, "confirm_min": {"person": 0.40, "animal": 0.40}, "reject_factor": 0.5, "ttl_s": 10.0, "margin": 0.6, "min_crop_px": 96, "new_track_max": 0.8, "vehicle_confirm": 0.6, "person_skip_area": 0.03, "raise_min": 0.25}
 # 0.3.24 labels: a person box covering >= person_skip_area of the frame is never re-checked. Its window (box + 0.6 margin each side) is larger than
 # the frame, so the re-check SHRINKS the person; it put 5 % of real people in doubt and caught 1 false box in 12.

@@ -23,6 +23,7 @@ import shape as SH
 from geom import iou, inside, moved
 import spots as SP
 import lookalikes as LA
+import scene as SC
 
 from defaults import FROZEN as _FZ, TRACKER as _T, SPOTS as _SP, WEAK_VEHICLE_THR, DETECT_THR, ANIMAL as _A, PERSON_ANIMAL_OVERLAP, MOVE_REF_S, MOVE_DIAG_FRAC, PERSON_IN_VEHICLE, FAST_IOU, FAST_MIN_SPAN_MS, FAST_SINGLE_CLAIM, FAST_SINGLE_CLAIM_ANIMAL, FAST_B_THR, FAST_SINGLE_SECOND_LOOK, SHORT_SIGHTING as _SS, SECOND_LOOK as _SL
 from dataclasses import dataclass, fields, asdict
@@ -114,6 +115,7 @@ class Config:
     occlusion_hold_s: float = _T["occlusion_hold_s"]
     parking_spots: bool = _T["parking_spots"]
     lookalikes: bool = _T["lookalikes"]
+    scene_objects: bool = _T["scene_objects"]
     detect_person: bool = _T["detect_person"]
     detect_vehicle: bool = _T["detect_vehicle"]
     detect_animal: bool = _T["detect_animal"]
@@ -764,6 +766,8 @@ class Session:
         self.frames = 0
         self.lookalikes = None            # the camera's lookalikes.Lookalikes (set by the Registry; kept across sessions)
         self.lookalike_hits = 0
+        self.scene = None                 # 0.3.67: the camera's scene.SceneObjects (set by the Registry; kept across sessions)
+        self.scene_hits = 0
         self.frozen_ref = None            # 0.3.65: person boxes of the episode's first frame not yet seen moving (see _drop_frozen)
         self.frozen_hits = 0
         self.started_ms = None
@@ -853,6 +857,33 @@ class Session:
             out.append(d)
         return out
 
+    def _drop_scene(self, t, detections, gray, claim=None):
+        """0.3.67: person/animal boxes that are a learnt scene object (scene.py: same place, same look, never moved for an hour) are marked
+        `scene` and left out; every frame also teaches the camera's scene (candidates, restarts, expiry). Needs the reduced gray frame."""
+        sc = self.scene
+        if sc is None or gray is None or not self.cfg.scene_objects:
+            return detections
+        idx, obs = [], []
+        for k, d in enumerate(detections):
+            g = "person" if d["cls"] == "person" else ("animal" if d["cls"] in ANIMALS else None)
+            if g is None:
+                continue
+            box = tuple(d["box"])
+            idx.append(k)
+            obs.append((g, box, SH.signature(gray, box)))
+        if not obs and claim not in ("person", "animal"):
+            sc.expire(t)
+            return detections
+        hit = {idx[j] for j in sc.observe(t, obs, claim)}
+        out = []
+        for k, d in enumerate(detections):
+            if k in hit:
+                d["scene"] = True
+                self.scene_hits += 1
+                continue
+            out.append(d)
+        return out
+
     def _drop_frozen(self, detections, claim=None):
         """0.3.65: person boxes already present in the episode's first frame that never moved are still objects (defaults.FROZEN): marked
         `frozen` and left out. The first frame's boxes are the reference; one seen moved (overlap below iou, at least moved_iou) leaves it.
@@ -894,6 +925,7 @@ class Session:
         detections = person_animal_overlap(detections)
         detections = self._drop_in_vehicle(t, detections)
         detections = self._drop_lookalikes(t, detections, gray)
+        detections = self._drop_scene(t, detections, gray, claim)
         detections = self._drop_frozen(detections, claim)
         pdets = [(float(d["score"]), tuple(d["box"])) for d in detections if d["cls"] == "person"]
         vdets = [(d["cls"], float(d["score"]), tuple(d["box"])) for d in detections if d["cls"] in VEHICLES and not d.get("weak") and d["score"] >= (DETECT_THR["vehicle"][d["cls"]] if d["cls"] == "bicycle" else self.cfg.vehicle_thr)]
@@ -995,7 +1027,7 @@ class Session:
                        "hold_until_ms": int(max(tr.last + p._hold(tr) * 1000.0 for tr in live)) if live else None},
             "vehicle": self.vehicle.snapshot(eff),
             "animal": self.animal.snapshot(eff),
-            "session": {"frames": self.frames, "started_ms": self.started_ms, "lookalikes": self.lookalike_hits, "frozen": self.frozen_hits},
+            "session": {"frames": self.frames, "started_ms": self.started_ms, "lookalikes": self.lookalike_hits, "frozen": self.frozen_hits, "scene": self.scene_hits},
         }
 
 
@@ -1019,6 +1051,7 @@ class Registry:
         self._over = {}          # camera -> (dict of overrides, last touched wall)
         self._spots = {}         # camera -> spots.Spots: known parking spots, kept across sessions (saved by the server)
         self._looks = {}         # camera -> lookalikes.Lookalikes: known look-alikes, kept across sessions (saved by the server)
+        self._scene = {}         # camera -> scene.SceneObjects: learnt scene objects, kept across sessions (saved by the server)
         self._next_sweep = 0.0
         self.lock = threading.RLock()
 
@@ -1085,6 +1118,8 @@ class Registry:
                 s.vehicle.spots = self._spots.setdefault(camera, SP.Spots())
             if s.lookalikes is None:
                 s.lookalikes = self._looks.setdefault(camera, LA.Lookalikes())
+            if s.scene is None:
+                s.scene = self._scene.setdefault(camera, SC.SceneObjects())
             s.update(t_ms, detections, wall_now, claim, gray)
             return s.snapshot(wall_now)
 
@@ -1200,6 +1235,35 @@ class Registry:
             if s is not None:
                 s.lookalikes = la
 
+    def scene_describe(self, camera):
+        with self.lock:
+            sc = self._scene.get(camera)
+            return ([], []) if sc is None else (sc.describe(), sc.learning())
+
+    def scene_forget(self, camera):
+        with self.lock:
+            sc = self._scene.get(camera)
+            if sc is None or not (sc.items or sc.cands):
+                return False
+            sc.items, sc.cands, sc.dirty = [], [], True
+            return True
+
+    def scene_dirty(self):
+        with self.lock:
+            out = {}
+            for cam, sc in self._scene.items():
+                if sc.dirty:
+                    out[cam] = sc.export()
+                    sc.dirty = False
+            return out
+
+    def scene_restore(self, camera, data):
+        with self.lock:
+            sc = self._scene[camera] = SC.SceneObjects.restore(data)
+            s = self._sessions.get(camera)
+            if s is not None:
+                s.scene = sc
+
     def reset(self, camera, wall_now=None, keep_vehicles=True):
         """Fresh episode: person, animal and fast-confirm state start over. Still and parked vehicle tracks are scene, not episode: with
         keep_vehicles they move to the new session (look, spot and parked state intact), so a camera trigger does not drop a parked car
@@ -1216,6 +1280,7 @@ class Registry:
                     s = self._sessions[camera] = Session(old.cfg, old.wall)
                     s.vehicle.tracks, s.vehicle.nid, s.vehicle.spots = kept, old.vehicle.nid, old.vehicle.spots
                     s.lookalikes = old.lookalikes
+                    s.scene = old.scene
             return True
 
     def listing(self, wall_now):
