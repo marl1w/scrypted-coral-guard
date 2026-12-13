@@ -200,11 +200,12 @@ export function validSourceFps(v: unknown): number | undefined {
 
 /**
  * With a known source rate the burst takes EVERY decoded frame and idle keeps every Nth real frame (N = source fps x interval,
- * about the interval's rate): no `fps` resampling. Resampling a 7 fps stream to 6 lost a quarter of its frames and sent
- * duplicates (RTMP rounds timestamps to 50 ms), and a 4 fps stream resampled to 6 sent two duplicate frames a second.
+ * rounded down: at least the interval's rate, a 7 fps stream idles at 2.3 fps, not 1.75): no `fps` resampling. Resampling a 7 fps
+ * stream to 6 lost a quarter of its frames and sent duplicates (RTMP rounds timestamps to 50 ms), and a 4 fps stream resampled
+ * to 6 sent two duplicate frames a second.
  */
 export function sourceStep(fps: number, sourceFps: number): number {
-    return Math.max(1, Math.round(sourceFps / fps));
+    return Math.max(1, Math.floor(sourceFps / fps));
 }
 
 function chainHead(hw: boolean, fps: number, burstFps?: number, sourceFps?: number): string {
