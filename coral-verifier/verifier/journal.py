@@ -29,14 +29,16 @@ def canon_truth(t):
     return "+".join(c for c in CLASSES if c in parts)
 
 
-def boxes_moved(frames):
+def boxes_moved(frames, parked=()):
     """Did any box move across an episode's stored frames? frames: one list of boxes per frame. A box with no box at the same place
     (geom.moved: one side redrawn by the detector is not a move) in some other frame moved, appeared or left. Fewer than two
-    frames: unknown, taken as moved (it stays a miss to look at)."""
+    frames: unknown, taken as moved (it stays a miss to look at). parked: (frame index, box index) of boxes on a parked track (0.5.3): they
+    match other frames' boxes but are no move themselves, as the detector often misses a parked car in one of the frames. A car that
+    drives off leaves its parked track, so its next boxes count."""
     if len(frames) < 2:
         return True
     limit = MOVE_DIAG_FRAC * math.sqrt(2.0)
-    return any(not any(not moved(b, x, limit) for x in other) for i, f in enumerate(frames) for b in f for j, other in enumerate(frames) if i != j)
+    return any(not any(not moved(b, x, limit) for x in other) for i, f in enumerate(frames) for k, b in enumerate(f) if (i, k) not in parked for j, other in enumerate(frames) if i != j)
 
 
 TRACK_MATCH_IOU = 0.3   # as the plugin matches a detection to a track (reply-view.ts vehicleState)
@@ -116,16 +118,18 @@ class Journal:
 
     def _car_moved(self, st):
         """Did a car move in this episode's stored frames (vehicle boxes at the strong floor or more)?"""
-        frames = []
+        frames, parked = [], set()
         for f in st["meta"]["frames"]:
             try:
                 with open(os.path.join(st["dir"], f["name"] + ".json")) as fh:
                     dets = json.load(fh).get("detections") or []
             except (OSError, ValueError):
                 continue
-            frames.append([d["box"] for d in dets if d.get("group") == "vehicle" and not d.get("weak") and d.get("second_look") != "rejected"
-                           and isinstance(d.get("box"), list) and len(d["box"]) == 4])
-        return boxes_moved(frames)
+            cars = [d for d in dets if d.get("group") == "vehicle" and not d.get("weak") and d.get("second_look") != "rejected"
+                    and isinstance(d.get("box"), list) and len(d["box"]) == 4]
+            parked |= {(len(frames), k) for k, d in enumerate(cars) if (d.get("track") or [None, None])[1] == "parked"}
+            frames.append([d["box"] for d in cars])
+        return boxes_moved(frames, parked)
 
     def _derive(self, st, truth):
         m = st["meta"]

@@ -388,6 +388,8 @@ def test_content_answers_any_combination_and_a_parked_car_is_scenery(tmp_path):
     assert JR.boxes_moved([[parked], [parked], [[0.6, 0.21, 0.9, 0.5]]]) is False                             # the same box in every frame
     assert JR.boxes_moved([[parked, car], [parked, [0.3, 0.5, 0.6, 0.9]]]) is True                             # one car drove on
     assert JR.boxes_moved([[parked], [parked, car]]) is True and JR.boxes_moved([[parked]]) is True            # a car arrived; one frame: unknown
+    assert JR.boxes_moved([[parked], []]) is True and JR.boxes_moved([[parked], []], {(0, 0)}) is False         # 0.5.3: a parked car missed in a frame
+    assert JR.boxes_moved([[parked], [car]], {(0, 0)}) is True                                                  # it drove off: its new box counts
     clk = Clock(); j = Journal(str(tmp_path), clock=clk)
     ep(j, "a", "pk-000001", "start", 1000); ep(j, "a", "pk-000001", "end", 2000, outcome="vetoed")
     st = j.eps["pk-000001"]
@@ -399,6 +401,20 @@ def test_content_answers_any_combination_and_a_parked_car_is_scenery(tmp_path):
     st["meta"]["label"] = "missed"; j._save_meta(st); j.stop()                                                     # a label from the earlier rule
     m = Journal(str(tmp_path), clock=clk).get("pk-000001")                                                        # derived again at start, the answer kept
     assert (m["label"], m["truth"], m["labels"][-1].get("rederived")) == ("correct", "vehicle", True)
+
+
+@pytest.mark.parametrize("state, label", [("parked", "correct"), ("still", "missed"), ("moving", "missed")])
+def test_a_parked_car_the_detector_misses_in_one_frame_is_no_miss(tmp_path, state, label):
+    """0.5.3: parked in the first frame, no box in the last one: scenery. Any other track state stays a miss to look at."""
+    j = Journal(str(tmp_path), clock=Clock())
+    ep(j, "a", "pk-000002", "start", 1000); ep(j, "a", "pk-000002", "end", 2000, outcome="vetoed")
+    st = j.eps["pk-000002"]
+    det = {"cls": "car", "group": "vehicle", "score": 0.5, "box": [0.6, 0.2, 0.9, 0.5], "track": [3, state]}
+    for i, (name, dets) in enumerate((("first", [det]), ("last", []))):
+        with open(os.path.join(st["dir"], name + ".json"), "w") as f:
+            json.dump({"t_ms": 1000 + i, "detections": dets}, f)
+        st["meta"]["frames"].append({"name": name, "role": name, "t_ms": 1000 + i})
+    assert j.set_label("pk-000002", None, None, "vehicle")[1]["label"] == label
 
 
 def test_truth_label_is_stored_and_a_plain_label_clears_it(tmp_path):

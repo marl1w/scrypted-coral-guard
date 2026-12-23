@@ -189,7 +189,9 @@ SPOTS = {
     "weak_iou": 0.7,          # a weak vehicle box keeps a vehicle parked in a trusted spot only when it overlaps the track this much
 }
 # Rule B (logged in 0.3.16, live since 0.3.18): claim=person + one person box at or above this, not on a still track, confirms (confirmed_by fast_b).
-FAST_B_THR = 0.45
+# 0.5.3: 0.55 (was 0.45). The person scores of a calibrated model are shifted up (raw 0.45 reads 0.65), so 0.45 had become a raw 0.27 and statues
+# confirmed. Ten days of reviewed episodes: 7 of 33 false alarms were below 0.55 at their best, none of 858 real people confirmed by this rule was.
+FAST_B_THR = 0.55
 # 0.3.15: with claim=person (the camera's own AI says person) one frame at or above this confirms at once (two independent sources agree).
 FAST_SINGLE_CLAIM = 0.75
 # 0.3.35: one person frame at or above this, confirmed by the second look and tall enough (single_min_h), confirms without a camera claim.
